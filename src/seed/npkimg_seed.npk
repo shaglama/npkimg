@@ -1,0 +1,112 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkimg (shaglama/npkimg).
+mod:npkimg_seed;
+
+#[derive(Copy)] pub struct:ImageId   = { int64:i; };
+#[derive(Copy)] pub struct:AtlasId   = { int64:i; };
+#[derive(Copy)] pub struct:PaletteId = { int64:i; };
+
+pub fixed ImageId:NO_IMAGE     = ImageId{ i: 0i64 };
+pub fixed AtlasId:NO_ATLAS     = AtlasId{ i: 0i64 };
+pub fixed PaletteId:NO_PALETTE = PaletteId{ i: 0i64 };
+
+#[derive(Copy)]
+pub struct:ImageLimits = {
+    int64:max_width;
+    int64:max_height;
+    int64:max_pixels;
+    int64:max_alloc_bytes;
+    int64:max_anim_frames;
+    int64:max_ticks;
+};
+
+pub func:check_image_dims = bool(int64:w, int64:h, int64:bpp, ImageLimits:lim) pure never fails {
+    if ((w <= 0i64) || (h <= 0i64) || (bpp <= 0i64) || (bpp > 16i64)) { pass false; }
+    if ((lim.max_width <= 0i64) || (lim.max_height <= 0i64)) { pass false; }
+    if ((w > lim.max_width) || (h > lim.max_height)) { pass false; }
+    if ((w > 268435456i64) || (h > 268435456i64)) { pass false; }
+    int64:pixels = w * h;
+    if ((lim.max_pixels <= 0i64) || (pixels > lim.max_pixels)) { pass false; }
+    int64:bytes = pixels * bpp;
+    if ((lim.max_alloc_bytes <= 0i64) || (bytes > lim.max_alloc_bytes)) { pass false; }
+    pass true;
+};
+
+// Exact W3C PNG Third Edition Paeth predictor (`p = a + b - c`, tie-break `pa <= pb && pa <= pc -> a`, else `pb <= pc -> b`, else `c`).
+pub func:paeth_predict = uint8(uint8:a_u8, uint8:b_u8, uint8:c_u8) pure never fails {
+    int64:a = a_u8 => int64;
+    int64:b = b_u8 => int64;
+    int64:c = c_u8 => int64;
+    int64:p = (a + b) - c;
+    int64:da = p - a;
+    int64:db = p - b;
+    int64:dc = p - c;
+    int64:pa = is (da < 0i64) : (0i64 - da) : da;
+    int64:pb = is (db < 0i64) : (0i64 - db) : db;
+    int64:pc = is (dc < 0i64) : (0i64 - dc) : dc;
+    if ((pa <= pb) && (pa <= pc)) { pass a_u8; }
+    if (pb <= pc) { pass b_u8; }
+    pass c_u8;
+};
+
+// QOI v1.0 running 64-slot index hash: `(r*3 + g*5 + b*7 + a*11) % 64`.
+pub func:qoi_color_hash = int64(uint8:r, uint8:g, uint8:b, uint8:a) pure never fails {
+    int64:ri = r => int64;
+    int64:gi = g => int64;
+    int64:bi = b => int64;
+    int64:ai = a => int64;
+    int64:sum = (ri * 3i64) + (gi * 5i64) + (bi * 7i64) + (ai * 11i64);
+    pass (sum & 63i64);
+};
+
+// Exact rounding premultiplication `round(c * a / 255)` via `t = c*a + 128; (t + (t >> 8)) >> 8`, exact for every c*a in [0, 65025].
+pub func:premul_u8 = uint8(uint8:c, uint8:a) pure never fails {
+    uint64:prod = ((c => uint64) * (a => uint64)) + 128u64;
+    uint64:res = (prod + (prod >> 8u64)) >> 8u64;
+    pass (res =>! uint8);
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    ImageLimits:lim = ImageLimits{
+        max_width: 16384i64,
+        max_height: 16384i64,
+        max_pixels: 67108864i64,
+        max_alloc_bytes: 536870912i64,
+        max_anim_frames: 4096i64,
+        max_ticks: 50000000i64
+    };
+    if (!(raw check_image_dims(1920i64, 1080i64, 4i64, lim))) { pass 1i32; }
+    if (raw check_image_dims(65535i64, 65535i64, 4i64, lim)) { pass 2i32; }
+    if ((raw paeth_predict(10u8, 20u8, 15u8)) != 15u8) { pass 3i32; }
+    int64:qh = raw qoi_color_hash(255u8, 128u8, 64u8, 255u8);
+    if ((qh < 0i64) || (qh >= 64i64)) { pass 4i32; }
+    if ((raw premul_u8(200u8, 255u8)) != 200u8) { pass 5i32; }
+    if ((raw premul_u8(200u8, 0u8)) != 0u8) { pass 6i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -11,14 +11,14 @@ Mandate: `safety > correctness > performance > all else` (`100% --extra-picky=no
 
 `npkimg` is Nitpick's native, zero-libc, formally verified image decoding, encoding, color-management, resampling, and texture-atlas engine. It sits directly above `npkcompress` (`https://github.com/shaglama/npkcompress`, initial commit `e934f11183b3607cf9dbd0e9a4787675e396b600`) and supplies decoded pixel surfaces, HiDPI-resampled icons, window/cursor assets (`ICO`/`CUR`), color-emoji bitmap strikes (`CBDT`/`CBLC` and `sbix` for `npktext-shape`), and packed GPU/software glyph-and-icon texture atlases to `npkgui` (`https://github.com/shaglama/npkgui`, initial commit `80aed381ba3041943b40c06ec264bff1e59d4cfc`).
 
-Historically, C and C++ image codecs (`libwebp`, `libpng`, `libjpeg-turbo`, `giflib`, `stb_image`) have constituted one of the highest-severity Remote Code Execution (RCE) surfaces in modern software—exemplified by the zero-click `libwebp` **CVE-2023-4863** Huffman heap overflow, `libpng`'s **CVE-2025-65018** 16-bit interlaced row-buffer overflow and 2026 stride/dangling-pointer advisories (**CVE-2026-22801**, **CVE-2026-33636**, **CVE-2026-46675**), `stb_image`'s 16-bit PGM/PNG type-confusion (**CVE-2021-42716**) and multi-frame GIF heap overflow (**CVE-2026-5185**), and decompression/EXIF/APNG frame-accumulation bombs. Even memory-safe Rust crates (`zune-jpeg` v0.4.11 panics on truncated scans, platform-dependent floating-point SIMD IDCT/resampling drift) leave reliability and determinism gaps unsuitable for AILP-grade safety-critical systems.
+Historically, C and C++ image codecs (`libwebp`, `libpng`, `libjpeg-turbo`, `giflib`, `stb_image`) have constituted one of the highest-severity Remote Code Execution (RCE) surfaces in modern software—exemplified by the zero-click `libwebp` **CVE-2023-4863** Huffman heap overflow, `libpng`'s **CVE-2025-65018** 16-bit interlaced row-buffer overflow and 2026 stride-truncation and Neon palette-expansion advisories (**CVE-2026-22801**, **CVE-2026-33636**), `stb_image`'s 16-bit PGM read as 8-bit (**CVE-2021-42716**) and multi-frame GIF heap overflow (**CVE-2026-5185**), and decompression/EXIF/APNG frame-accumulation bombs. Even memory-safe Rust crates (`zune-jpeg` v0.4.11 panics on truncated scans, platform-dependent floating-point SIMD IDCT/resampling drift) leave reliability and determinism gaps unsuitable for AILP-grade safety-critical systems.
 
 `npkimg` eliminates every one of these failure classes structurally:
 
 1. **100% `--extra-picky=no-wildx` Nitpick, Zero-Libc, Zero Panics on Untrusted Bytes**: Every malformed header, truncated stream, oversubscribed prefix tree, cyclic EXIF IFD, or quota violation returns a typed domain diagnostic (`ImgStatus` / `ImgResult<T>`) without triggering `failsafe` traps or leaking `wild` memory.
 2. **Zero-Float Bit-Exact Determinism (`-O0 == -O2` Across All ISAs)**: All color-space conversions (`sRGB <-> Q16.16 Linear Light`, `YCbCr -> RGB BT.601`), JPEG 8x8 Inverse DCT (12-multiply integer Loeffler `jidctint` kernel), premultiplied-alpha compositing, and Mitchell-Netravali / Lanczos-3 / Box mipmap resampling operate purely in overflow-checked `int64` / `int128` fixed-point arithmetic and `fixed` static LUTs. Zero `float` or `double` instructions execute in any codec or pixel-pipeline core path.
 3. **Unified `ImageLimits` + `TickBudget` Resource Firewall**: Every decode, encode, animation-frame step, and ancillary chunk (`iCCP`, `eXIf`, `zTXt`, `iTXt`) passes through a single mandatory pre-allocation budget gate checking `max_width`, `max_height`, `max_pixels`, `max_alloc_bytes` (accounting for *all* live session arenas, Adam7 scratch rows, Huffman tables, LZW stacks, and animation compose/previous canvases), `max_anim_frames`, and monotonic `TickBudget` operations.
-4. **Linear-Light Premultiplied-Alpha GUI Pipeline**: `npkgui` never blends antialiased icons, cursors, or color glyphs directly in gamma-encoded sRGB (which darkens mipmaps from `0.46` to `0.30` luminance and distorts text/icon strokes by ~33%). `npkimg` provides exact LUT-backed `Rgba8Srgb <-> Q16.16 Linear <-> Rgba8Premul` / `Bgra8Premul` pipelines plus zero-copy `Bgra8Srgb` swizzling for X11/Wayland/Win32/Metal surfaces and deterministic Guillotine + Shelf atlas packing.
+4. **Linear-Light Filtering, Encoded-sRGB Compositing**: `npkgui` never filters (scales, mipmaps) images or blends text coverage in gamma-encoded sRGB (averaging a black/white checkerboard in sRGB code values gives `0.214` linear luminance instead of `0.5`, which darkens mipmaps and distorts text strokes). Finished `Bgra8Premul` images, icons and color glyphs are then composited on the encoded bytes with `premul_u8` alpha, the one convention both render backends share (`NPKRENDER-INTEGRATION-BLUEPRINT.md`, "Color & Alpha Space"). `npkimg` provides exact LUT-backed `Rgba8Srgb <-> Q16.16 Linear <-> Rgba8Premul` / `Bgra8Premul` pipelines plus zero-copy `Bgra8Srgb` swizzling for X11/Wayland/Win32/Metal surfaces and deterministic Guillotine + Shelf atlas packing.
 
 ---
 
@@ -34,7 +34,8 @@ Agents implementing Work Packages in `shaglama/npkimg` MUST obey these compiler-
    - Native functions returning no value declare `NIL(...)` and terminate with `pass NIL;` (`void` is strictly illegal outside `extern` blocks). Native functions are implicitly wrapped in `Result<T>` unless annotated `never fails` (or `pure never fails`); **never** write `Result<Foo>` as a function return type!
    - When calling a `never fails` helper, unwrap at the callsite with `raw fn(args)`. When propagating a fallible function's error, use `relay fn(args)`.
 2. **Coding Conventions & Control Flow**:
-   - **Single variable per line**, pointer asterisks/arrows adjacent to type (`wild uint8->:buf`), **zero implicit type conversions** (widen via `x => int64`; explicit modular narrow via `x =>! uint8` per `D-210.3`).
+   - **Single variable per line**, pointer asterisks/arrows adjacent to type (`wild uint8->:buf`), **zero implicit type conversions** (widen via `x => int64`; explicit modular narrow via `x =>! uint8` per `D-210.3`). Plain `+ - *` trap on overflow; modular math uses `+% -% *%`.
+   - **Hex literals** are digit-first with a `hex` suffix (`0FFFFhexu32`); `0x...` is `NITPICK-LEX-003`. The `0x` constants in this document are prose notation, not source.
    - **Conditional expressions**: `is (cond) : then_expr : else_expr` (parenthesize nested `is` branches).
    - **Pattern matching (`pick`)**: Arms use qualified enum dot syntax `(ImgFormat.Png) { ... },` and the wildcard arm is **`(*) { ... }`** (**never** `_` or `(_)`, which triggers `NITPICK-PARSE-001` / `NITPICK-RESOLVE-002`).
    - **Exhaustive `failsafe` (`D-179` / `NITPICK-REACH-002`)**: Every test/CLI binary's `func:failsafe = int32(Error:e)` MUST explicitly name all 14 reachable runtime `Error` arms (`OutOfBounds`, `IntOverflow`, `DivByZero`, `DivOverflow`, `ShiftRange`, `LimitViolated`, `DecreasesViolated`, `HeapOom`, `HeapBadRequest`, `StackExhausted`, `MachineFault`, `Unreachable`, `WildLeak`, `DriverLeak`) before `(*)`, because `(*)` deliberately counts for nothing in `REACH-002`. `exit` is legal **only** in `main` and `failsafe`.
@@ -93,9 +94,10 @@ npkimg/
 │   │   ├── transform_blit.npk           # PORT-IMG-11: Exif 1..8 lossless dihedral flips/rotations, sub-rect crop, Porter-Duff OVER compositor
 │   │   └── atlas_packer.npk             # PORT-IMG-12: Deterministic Shelf + Guillotine rectangle packer with 1-px extrusion border
 │   ├── api/
-│   │   └── npkimg_api.npk               # Unified public facade for npkgui & npktext-shape (CBDT/CBLC/sbix strike helper)
+│   │   └── npkimg_api.npk               # PORT-IMG-12: Unified public facade for npkgui & npktext-shape (CBDT/CBLC/sbix strike helper)
+│   ├── seed/
+│   │   └── npkimg_seed.npk                 # Phase-0 executable contract & NIKOS proof harness
 │   └── bin/
-│       ├── npkimg_seed.npk              # Phase-0 executable contract & NIKOS proof harness
 │       └── npkimg_cli.npk               # Standalone inspect / transcode / hash / benchmark CLI for differential testing
 └── tests/
     ├── check_npkimg_plan.py             # Plan/contract parity checker
@@ -118,7 +120,7 @@ npkimg/
 | `PORT-IMG-09` | `JPEG` (`ITU-T T.81` Baseline `SOF0` + Progressive `SOF2` + Integer Loeffler IDCT + Cycle-Safe Exif) | `WP-19` | `src/codecs/{jpeg_huff_idct,jpeg_exif}.npk` | `npkgui`, `npktext-shape` (`sbix` JPEG strikes) |
 | `PORT-IMG-10` | **RFC 9649 `WebP`** (`RIFF`/`VP8X`/`ALPH`/`ANIM` + `VP8L` Lossless + `VP8` Lossy Intra-Frame) | `WP-22` | `src/codecs/{webp_vp8l,webp_vp8_riff}.npk` | `npkgui` modern web/UI assets |
 | `PORT-IMG-11` | Linear-Light Fixed-Point Resampler (`Box`/`Bilinear`/`Mitchell`/`Lanczos3`), Exif Orient, Porter-Duff Blit | `WP-24` | `src/ops/{resample,transform_blit}.npk` | `npkgui` HiDPI scaling (`1.25x`/`1.5x`/`2.0x`) |
-| `PORT-IMG-12` | Deterministic Shelf + Guillotine Texture Atlas Packer & Unified Public Facade | `WP-26` | `src/ops/atlas_packer.npk`, `src/api/npkimg_api.npk` | `npkgui` renderer, `npktext-shape` glyph cache |
+| `PORT-IMG-12` | Deterministic Shelf + Guillotine Texture Atlas Packer (`AtlasPacker`) & Unified Public Facade | `WP-26` | `src/ops/atlas_packer.npk`, `src/api/npkimg_api.npk` | `npkgui` renderer, `npktext-shape` glyph cache |
 
 ---
 
@@ -134,8 +136,8 @@ pub enum:PixelFormat = {
     Rgb8Srgb;        // 3 B/px: packed 24-bit sRGB (codec-internal / export)
     Rgba8Srgb;       // 4 B/px: straight (unpremultiplied) sRGB + linear alpha
     Bgra8Srgb;       // 4 B/px: straight BGRA for X11/Wayland/Win32/Metal zero-copy upload
-    Rgba8Premul;     // 4 B/px: sRGB-encoded RGB premultiplied in linear light, or fast premul sprite
-    Bgra8Premul;     // 4 B/px: primary `npkgui` CPU/GPU compositing target!
+    Rgba8Premul;     // 4 B/px: sRGB-encoded RGB times alpha on the encoded bytes (`premul_u8`)
+    Bgra8Premul;     // 4 B/px: same rule, BGRA order: primary `npkgui` CPU/GPU compositing target!
     Rgba16Unorm;     // 8 B/px: 16-bit PNG / PGM / HDR intermediate
     RgbaQ16Linear;   // 16 B/px: 4 x int32 Q16.16 [0..65536] deterministic linear-light working format!
 };
@@ -185,19 +187,19 @@ To avoid circular repository dependencies or blocking parallel development while
    - Alpha `a` is **always linear** (`a_q16 = ((a => uint32) * 65793u32 + 128u32) >> 8u32`, mapping `0 -> 0`, `255 -> 65536` exact).
    - To premultiply `(r_srgb, g_srgb, b_srgb, a)` for `npkgui` linear blending:
      `r_lin_premul = (SRGB8_TO_LINEAR_Q16[r_srgb] * (a => uint32) + 127u32) / 255u32`.
-   - For fast 8-bit `Rgba8Premul` / `Bgra8Premul` surfaces, provide both `AlphaMode.LinearPremulSrgb8` (convert `sRGB8 -> LinearQ16`, multiply by `a/255`, re-encode `LinearQ16 -> sRGB8` or keep linear per surface descriptor) and exact straight-space `premul_u8(c, a) = ((c*a + 128) + ((c*a + 128) >> 8)) >> 8` (required for Porter-Duff parity with APNG/WebP `ANMF` canvas blending specs!).
+   - For fast 8-bit `Rgba8Premul` / `Bgra8Premul` surfaces, the stack-wide form is the encoded-byte `premul_u8` below; also provide `AlphaMode.LinearPremulSrgb8` for callers outside the GUI path (convert `sRGB8 -> LinearQ16`, multiply by `a/255`, re-encode `LinearQ16 -> sRGB8` or keep linear per surface descriptor). Exact encoded-space `premul_u8(c, a) = ((c*a + 128) + ((c*a + 128) >> 8)) >> 8` (required for Porter-Duff parity with APNG/WebP `ANMF` canvas blending specs!).
 3. **16-Bit -> 8-Bit Deterministic Triangular Dither**:
    - When down-converting `Rgba16Unorm` or `RgbaQ16Linear` to 8-bit `Rgba8Srgb`, apply a deterministic spatial 4x4 Bayer / 2-sample IGN triangular dither *after* applying the sRGB OETF to eliminate banding in subtle UI gradients.
 
 ### 4.4 Format-by-Format Granular Codec Specifications & CVE Hardening
 
 #### A. Netpbm (`PBM`/`PGM`/`PPM`/`PAM`), `TGA` & `QOI` v1.0 (`PORT-IMG-05`, `WP-07..09`)
-- **Netpbm (`P1..P7`)**: Skip `#` comments safely (bounded line/comment bytes charged to `TickBudget`). **CVE-2021-42716 Fix**: When `maxval > 255` (`256..65535`), allocate `Rgba16Unorm` (`2` bytes/channel big-endian, scaled cleanly via `(sample * 65535 + (maxval >> 1)) / maxval`), never stuffing 16-bit samples into an 8-bit buffer!
+- **Netpbm (`P1..P7`)**: Skip `#` comments safely (bounded line/comment bytes charged to `TickBudget`). **CVE-2021-42716 Fix**: When `maxval > 255` (`256..65535`), allocate `Rgba16Unorm` (`2` bytes/channel big-endian, rejecting `sample > maxval`, scaled cleanly via `(sample * 65535 + (maxval >> 1)) / maxval`), never stuffing 16-bit samples into an 8-bit buffer!
 - **TGA**: Support uncompressed and RLE true-color/grayscale/colormapped images (`image_type` `1, 2, 3, 9, 10, 11`), origin bits `(descriptor >> 4) & 3` (bottom-left vs top-left). **RLE Bomb Fix**: Every RLE packet (`1 + (hdr & 0x7F)` pixels) validates `pixels_written + run_len <= total_pixels` before writing (clamping/failing on scanline or frame overrun).
 - **QOI v1.0 (Exact Spec v1.0, 2022-01-05)**:
   - Validate 14-byte header: `"qoif"`, `width > 0`, `height > 0`, `channels in {3, 4}`, `colorspace in {0, 1}`.
   - Running state: `prev = {0, 0, 0, 255}`, `index: Rgba8[64]` zero-initialized (`{0,0,0,0}`, note slot `(0*3 + 0*5 + 0*7 + 0*11) % 64 = 0` holds `{0,0,0,0}` initially while `prev` is `{0,0,0,255}`!).
-  - Tag precedence: check full 8-bit `0xFE` (`QOI_OP_RGB`) and `0xFF` (`QOI_OP_RGBA`) **before** masking `b1 >> 6` (`00`=`INDEX`, `01`=`DIFF` bias `-2`, `10`=`LUMA` `dg` bias `-32` & `dr_dg`/`db_dg` bias `-8`, `11`=`RUN` length `(b1 & 0x3F) + 1` in `1..62`). All channel deltas use modular `uint8` wrapping (`((prev.r => uint32) + delta_u32) =>! uint8`).
+  - Tag precedence: check full 8-bit `0xFE` (`QOI_OP_RGB`) and `0xFF` (`QOI_OP_RGBA`) **before** masking `b1 >> 6` (`00`=`INDEX`, `01`=`DIFF` bias `-2`, `10`=`LUMA` `dg` bias `-32` & `dr_dg`/`db_dg` bias `-8`, `11`=`RUN` length `(b1 & 0x3F) + 1` in `1..62`). All channel deltas use modular `uint8` wrapping (`(((prev.r => uint32) +% field_u32) -% bias_u32) =>! uint8`; plain `-` would trap whenever `prev + field < bias`).
   - Require exact pixel completion (`px_pos == total_pixels`) followed by the exact 8-byte end marker `0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01`. Encoder enforces the QOI spec rule: never emit two consecutive `QOI_OP_INDEX` chunks to the same index (emit `QOI_OP_RUN` instead).
 
 #### B. `BMP`, `ICO` & `CUR` (`PORT-IMG-06`, `WP-10..11`)
@@ -212,7 +214,7 @@ To avoid circular repository dependencies or blocking parallel development while
   - Auto-dispatch each entry payload: if payload starts with `\x89PNG\r\n\x1a\n`, delegate directly to `PORT-IMG-07` (`png_apng.npk`); otherwise decode headerless DIB (noting DIB `height` in `ICO`/`CUR` is `2 * actual_height` covering XOR color bitmap + 1-bpp AND transparency mask!). Expose `select_best_icon(entries, target_px)` for `npkgui` HiDPI window icons.
 
 #### C. W3C PNG Third Edition (`2025-06-24`) & APNG (`PORT-IMG-07`, `WP-12..14`)
-- **Specification Baseline**: Conform to **W3C PNG Third Edition** (W3C Recommendation, 24 June 2025), which natively integrates **APNG** (`acTL`, `fcTL`, `fdAT`), **HDR CICP** (`cICP`, `mDCv`, `cLLI`), and **`eXIf`**.
+- **Specification Baseline**: Conform to **W3C PNG Third Edition** (W3C Recommendation, 24 June 2025), which natively integrates **APNG** (`acTL`, `fcTL`, `fdAT`), **HDR CICP** (`cICP`, `mDCV`, `cLLI`), and **`eXIf`**.
 - **Chunk Framing & Checksums**: Validate 8-byte signature `89 50 4E 47 0D 0A 1A 0A`. Every chunk `{ len: uint32, tag: uint32, data: uint8[len], crc: uint32 }` validates `len <= 2147483647u32` and `pos + 12 + len <= buf.len` in `int64`, checking IEEE CRC-32 over `tag || data`. Per PNG 3rd Ed, unknown or malformed *ancillary* chunks (`(tag_byte0 & 0x20) != 0`) log a non-fatal warning flag without aborting decode, whereas malformed *critical* chunks abort immediately.
 - **Valid `(color_type, bit_depth)` Matrix**:
   - `0` (Grayscale): `1, 2, 4, 8, 16`
@@ -229,7 +231,7 @@ To avoid circular repository dependencies or blocking parallel development while
 - **Color & Metadata Chunks**:
   - `cICP` (4 bytes): Store `CicpTag` directly on `ImageSurface` (validating `matrix_coefficients == 0` per PNG 3rd Ed). Precedence hierarchy per PNG 3rd Ed: `cICP` > `iCCP` > `sRGB` > `gAMA`+`cHRM` > default sRGB.
   - `tRNS`: For color type `3`, populate alpha values `0..tRNS.len-1` in `palette[256]` (rejecting `tRNS.len > plte_count`). For color types `0` and `2`, match the exact 16-bit transparent key *before* bit-depth scaling!
-  - `eXIf`: Delegate to the cycle-guarded TIFF IFD parser (`PORT-IMG-09`) with a hard `64`-entry / `1 MiB` cap.
+  - `eXIf`: Expose the payload as raw bytes under a hard `1 MiB` cap, so Track C does not wait for Track D; the facade (`WP-26`) reads the orientation from it with the cycle-guarded TIFF IFD parser (`PORT-IMG-09`).
 - **APNG Multi-Frame State Machine**:
   - Validate `acTL` (`num_frames >= 1 && num_frames <= lim.max_anim_frames`).
   - Maintain `canvas` and (only when at least one `fcTL` uses `APNG_DISPOSE_OP_PREVIOUS = 2`) `prev_canvas`, charging both to `lim.max_alloc_bytes`.
@@ -243,7 +245,7 @@ To avoid circular repository dependencies or blocking parallel development while
   - **CVE-2026-5185 & CVE-2025-31344 Fixes**: Validate every Image Descriptor (`left + sub_w <= screen_w && top + sub_h <= screen_h`, or expand/clamp strictly per `ImageLimits` policy before allocating) and verify `color_idx < active_palette_len` on every output pixel. Support 4-pass GIF interlacing (`(start, step) = (0,8), (4,8), (2,4), (1,2)`).
 
 #### E. `JPEG` (`ITU-T T.81` Baseline `SOF0` + Progressive `SOF2` + Exif, `PORT-IMG-09`, `WP-17..19`)
-- **Markers & Framing**: Parse `SOI` (`FF D8`), `APP0` (`JFIF`), `APP1` (`Exif\0\0`), `APP14` (`Adobe` color transform `0`/`1`=YCbCr/`2`=YCCK), `DQT` (8-bit & 12/16-bit tables, validating `table_id <= 3` and **rejecting any zero quantizer entry `q[k] == 0`**), `DHT` (`class in {0,1}`, `id <= 3`, canonical Kraft-inequality prefix validation `sum 2^(16-L) <= 65536`), `DRI` (restart interval), `SOF0` (Baseline DCT), `SOF2` (Progressive DCT, `1..4` components, sampling factors `H_i, V_i in 1..4`, `sum(H_i * V_i) <= 10`), `SOS`, `RST0..RST7`, `EOI` (`FF D9`). Explicitly return `ImgStatus.ErrUnsupportedJpegArithmeticOrLossless` on `SOF3`/`SOF9`/`SOF10`.
+- **Markers & Framing**: Parse `SOI` (`FF D8`), `APP0` (`JFIF`), `APP1` (`Exif\0\0`), `APP14` (`Adobe` color transform `0`/`1`=YCbCr/`2`=YCCK), `DQT` (8-bit & 12/16-bit tables, validating `table_id <= 3` and **rejecting any zero quantizer entry `q[k] == 0`**), `DHT` (`class in {0,1}`, `id <= 3`, canonical Kraft-inequality prefix validation `sum 2^(16-L) <= 65536`), `DRI` (restart interval), `SOF0` (Baseline DCT), `SOF2` (Progressive DCT, `1..4` components, sampling factors `H_i, V_i in 1..4`, and `sum(H_i * V_i) <= 10` over the components of each interleaved scan, T.81 §B.2.3), `SOS`, `RST0..RST7`, `EOI` (`FF D9`). Explicitly return `ImgStatus.ErrUnsupportedJpegArithmeticOrLossless` on every other `SOFn` (`SOF1`, `SOF3`, `SOF5..SOF7`, `SOF9..SOF11`, `SOF13..SOF15`).
 - **Progressive `SOF2` Bomb & OOB Hardening**:
   - Allocate MCU `int16[64]` coefficient blocks once in `ImgSession` (charged to `lim.max_alloc_bytes`).
   - Cap total `SOS` scans to `max_jpeg_scans = 64` (defeating 10,000-scan progressive CPU DoS bombs!).
@@ -260,13 +262,13 @@ To avoid circular repository dependencies or blocking parallel development while
 #### F. IETF RFC 9649 `WebP` (`VP8L` Lossless, `VP8` Lossy & `VP8X`/`ANIM`, `PORT-IMG-10`, `WP-20..22`)
 - **Specification Baseline**: **IETF RFC 9649** (*WebP Image Format*, published November 2024).
 - **CVE-2023-4863 Structural Elimination in `VP8L` Canonical Prefix Tables**:
-  - RFC 9649 §3.7.2 restricts `VP8L` Huffman code lengths to `MAX_ALLOWED_CODE_LENGTH = 15`. `CVE-2023-4863` occurred because `libwebp` pre-allocated a fixed global buffer (`FIXED_TABLE_SIZE = 630 * 3 + 410`) for a group of 5 Huffman trees assuming worst-case valid Kraft trees, then failed to reject oversubscribed/incomplete code-length histograms or check remaining table capacity before `ReplicateValue()`.
+  - RFC 9649 §3.7.2 restricts `VP8L` Huffman code lengths to `MAX_ALLOWED_CODE_LENGTH = 15`. `CVE-2023-4863` occurred because `libwebp` pre-allocated a fixed buffer (`FIXED_TABLE_SIZE = 630 * 3 + 410` for red/blue/alpha/distance, plus `654..2704` for green by color-cache size) for a group of 5 Huffman trees assuming worst-case valid Kraft trees, then failed to reject oversubscribed/incomplete code-length histograms or check remaining table capacity before `ReplicateValue()`.
   - In `npkimg`:
-    1. **Strict Kraft Inequality Pre-Check**: For every non-trivial alphabet, compute `kraft_sum = sum_{sym: len[sym] > 0} (1 << (15 - len[sym]))`. Require **`kraft_sum == 32768`** (exact complete binary tree; single-symbol trees handled separately via simple-code syntax). Any incomplete (`< 32768`) or oversubscribed (`> 32768`) histogram is rejected *before* building lookup slots!
-    2. **Exact Two-Pass Subtable Sizing + Slice Bounds**: Pass 1 computes the exact 2-level table slot count (`root_bits = 8` + sum of `1 << sub_bits` across `>8`-bit prefixes) and checks it against `VP8L_MAX_SINGLE_TREE_TABLE = 2320` and `ImgSession` arena bounds; Pass 2 populates `uint32[]` entries through Nitpick's bounds-checked slice indexing (`0` raw unchecked pointer arithmetic!).
+    1. **Strict Kraft Inequality Pre-Check**: For every non-trivial alphabet, compute `kraft_sum = sum_{sym: len[sym] > 0} (1 << (15 - len[sym]))`. Require **`kraft_sum == 32768`** (exact complete binary tree). The one exception is a single-leaf tree (RFC 9649 §3.7.2.1): exactly one non-zero length, coded by either the simple or the normal code-length code, is complete and consumes `0` bits per symbol. Any other incomplete (`< 32768`) or oversubscribed (`> 32768`) histogram is rejected *before* building lookup slots!
+    2. **Exact Two-Pass Subtable Sizing + Slice Bounds**: Pass 1 computes the exact 2-level table slot count (`root_bits = 8` + sum of `1 << sub_bits` across `>8`-bit prefixes) and checks it against `VP8L_MAX_SINGLE_TREE_TABLE = 2704` (the worst case for the `2328`-symbol green alphabet with an 11-bit color cache) and `ImgSession` arena bounds; Pass 2 populates `uint32[]` entries through Nitpick's bounds-checked slice indexing (`0` raw unchecked pointer arithmetic!).
 - **`VP8L` Pipeline (RFC 9649 §3)**:
   - Signature `0x2F`, 14-bit `width - 1` & `height - 1` (`1..16384`), `alpha_is_used`, `version == 0` (reject `version != 0`).
-  - Decode up to 4 optional transforms (predictor `0..13` modes, cross-color `3.5` signed fixed-point `(t * c) >> 5`, subtract-green, color-indexing `<= 256` palette with `1/2/4/8`-bit pixel bundling), optional `1..11`-bit color cache (`hash = (0x1e35a7bd * argb) >> (32 - bits)`), meta-prefix image, and LZ77 stream including the **exact 120-entry 2D spatial distance lut** (`dist = max(1, xi + yi * width)`), then invert transforms in reverse order.
+  - Decode up to 4 optional transforms (predictor `0..13` modes, cross-color `3.5` signed fixed-point `(t * c) >> 5`, subtract-green, color-indexing `<= 256` palette with `1/2/4/8`-bit pixel bundling), optional `1..11`-bit color cache (`hash = (argb *% 506832829u32) >> (32 - bits)`, multiplier `0x1E35A7BD`; plain `*` would trap), meta-prefix image, and LZ77 stream including the **exact 120-entry 2D spatial distance lut** (`dist = max(1, xi + yi * width)`), then invert transforms in reverse order.
 - **`VP8` Lossy Intra-Frame & `RIFF`/`VP8X` Container**:
   - Parse `RIFF`/`WEBP` with 1-byte even-padding alignment, `VP8X` canvas (`(w) * (h) <= 2^32 - 1`), `ALPH` plane (uncompressed or `VP8L` green-channel compressed + None/Horizontal/Vertical/Gradient unfiltering), and `ANIM`/`ANMF` multi-frame composition (`FrameX * 2`, `FrameY * 2`).
   - Implement RFC 6386 intra-frame (`keyframe`) boolean arithmetic decoder (`bd_read`), 16x16 / 4x4 luma & 8x8 chroma intra prediction modes, Walsh-Hadamard (`WHT`) + exact 4x4 integer IDCT (`20091` / `35468` fixed-point), and normal/simple loop filter.
@@ -290,12 +292,12 @@ To avoid circular repository dependencies or blocking parallel development while
 - **Stage 0 (`WP-00..WP-03`, Sequential)**: Build scripts, `ImgSession` arena, frozen `PORT-IMG-01..03` contracts, `npkcompress` adapter seed, and NIKOS-verified Phase-0 seed.
 - **Stages 1–3 (`WP-04..WP-25`, 6 Zero-Collision Parallel Worker Tracks `A..F`)**:
   - **Track A (`src/color/*`)**: `WP-04..WP-06` (`PORT-IMG-04` sRGB/Linear LUTs, premul/SIMD swizzle, `cICP`/YCbCr).
-  - **Track B (`src/codecs/{probe,netpbm_tga,qoi,bmp_ico_cur}.npk`)**: `WP-07..WP-11` (`PORT-IMG-05` & `PORT-IMG-06`).
+  - **Track B (`src/codecs/{probe,netpbm_tga,qoi,bmp_ico_cur}.npk`)**: `WP-07..WP-11` (`PORT-IMG-05` & `PORT-IMG-06`). `WP-11` embeds PNG icons, so it starts only once Track C has delivered `PORT-IMG-07` (`WP-14`).
   - **Track C (`src/codecs/{png_filters,png_apng}.npk`)**: `WP-12..WP-14` (`PORT-IMG-07` W3C PNG 3rd Ed + APNG + PNG Encoder).
   - **Track D (`src/codecs/{gif,jpeg_huff_idct,jpeg_exif}.npk`)**: `WP-15..WP-19` (`PORT-IMG-08` GIF + `PORT-IMG-09` JPEG/Exif).
   - **Track E (`src/codecs/{webp_vp8l,webp_vp8_riff}.npk`)**: `WP-20..WP-22` (`PORT-IMG-10` RFC 9649 WebP).
-  - **Track F (`src/ops/*`)**: `WP-23..WP-25` (`PORT-IMG-11` Resampler/Compositor + `PORT-IMG-12` Atlas Packer).
-- **Stage 4 (`WP-26..WP-27`, Convergence)**: Unified `npkimg_api.npk` + `npkimg_cli.npk`, multi-oracle differential verification (`PngSuite`, QOI suite, WebP/JPEG corpora, CVE/bomb regression suite), and self-obligations + NIKOS `SAFE` signoff.
+  - **Track F (`src/ops/*`)**: `WP-23..WP-25` (`PORT-IMG-11` Resampler/Compositor + the Atlas Packer half of `PORT-IMG-12`).
+- **Stage 4 (`WP-26..WP-27`, Convergence)**: Unified `npkimg_api.npk` (completes `PORT-IMG-12`) + `npkimg_cli.npk`, multi-oracle differential verification (`PngSuite`, QOI suite, WebP/JPEG corpora, CVE/bomb regression suite), and self-obligations + NIKOS `SAFE` signoff.
 
 ### 5.2 Master Work-Package Table (`WP-00..WP-27`)
 
@@ -303,7 +305,7 @@ To avoid circular repository dependencies or blocking parallel development while
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `WP-00` | `Stage 0` | `TIER-S` | `nitpick.toml`, `scripts/build.sh`, `scripts/verify_seed.sh`, `scripts/verify_nikos.sh` | `NONE -> NONE` | Out-of-tree `npkc --extra-picky=no-wildx` static builder + SROA->`ikos-pp`->`ikos-analyzer` NIKOS script (`AT-IMG-01`). |
 | `WP-01` | `Stage 0` | `TIER-M` | `src/contracts/handles.npk`, `src/session/img_session.npk` | `NONE -> PORT-IMG-01` | Frozen `int64` handles (`ImageId`, `FrameId`, `AtlasId`, `PaletteId`, `IccId`) + single `ImgSession` arena with `max_alloc_bytes` quota tracking (`AT-IMG-01`, `AT-IMG-02`). |
-| `WP-02` | `Stage 0` | `TIER-M` | `src/contracts/pixel_types.npk`, `src/contracts/errors.npk`, `src/session/byte_cursor.npk`, `src/bin/npkimg_seed.npk` | `PORT-IMG-01 -> PORT-IMG-02` | `PixelFormat`, `CicpTag`, `ImageLimits`, `TickBudget`, `ImgStatus`, BE/LE `ByteCursor` & `BitReader`, and NIKOS-verified Phase-0 seed (`AT-IMG-01..03`). |
+| `WP-02` | `Stage 0` | `TIER-M` | `src/contracts/pixel_types.npk`, `src/contracts/errors.npk`, `src/session/byte_cursor.npk`, `src/seed/npkimg_seed.npk` | `PORT-IMG-01 -> PORT-IMG-02` | `PixelFormat`, `CicpTag`, `ImageLimits`, `TickBudget`, `ImgStatus`, BE/LE `ByteCursor` & `BitReader`, and NIKOS-verified Phase-0 seed (`AT-IMG-01..03`). |
 | `WP-03` | `Stage 0` | `TIER-H` | `src/contracts/compress_port.npk` | `PORT-IMG-01, PORT-IMG-02 -> PORT-IMG-03` | Bounded-output `ZlibStreamState` / RFC 1950+1951 `inflate` & fixed/stored `deflate` seed + IEEE `crc32` & `adler32` adapter ready for `npkcompress` cutover (`AT-IMG-04`). |
 | `WP-04` | `Stage 1 / Track A` | `TIER-M` | `src/color/srgb_lut.npk` | `PORT-IMG-02 -> NONE` | Exact 256-entry `sRGB8 -> Q16.16 Linear` LUT + `Q16.16 -> sRGB8` threshold converter with 256/256 round-trip proof (`AT-IMG-05`). |
 | `WP-05` | `Stage 1 / Track A` | `TIER-M` | `src/color/premul_swizzle.npk` | `PORT-IMG-01, PORT-IMG-02 -> NONE` | Linear & straight premul/unpremul, `simd<uint8, 16>` `RGBA<->BGRA` swizzle, and 16->8-bit deterministic triangular dither (`AT-IMG-05`). |
@@ -316,7 +318,7 @@ To avoid circular repository dependencies or blocking parallel development while
 | `WP-12` | `Stage 1 / Track C` | `TIER-H` | `src/codecs/png_filters.npk` | `PORT-IMG-01, PORT-IMG-02 -> NONE` | PNG `None`/`Sub`/`Up`/`Avg`/`Paeth` SIMD/scalar unfiltering, min-sum-of-abs-diff encoder filter selector, and native-bit-depth Adam7 scatter (`AT-IMG-09`). |
 | `WP-13` | `Stage 2 / Track C` | `TIER-H` | `src/codecs/png_apng.npk` (Part 1: PNG 3rd Ed) | `PORT-IMG-01..04 -> NONE` | W3C PNG 3rd Ed (`2025-06-24`) critical/ancillary parser (`IHDR`, `PLTE`, `tRNS`, `cICP`, `sRGB`, `gAMA`, `cHRM`, `iCCP`, `eXIf`, `pHYs`, `IDAT`, `IEND`) + lossless PNG encoder (`AT-IMG-09`, `AT-IMG-10`). |
 | `WP-14` | `Stage 2 / Track C` | `TIER-H` | `src/codecs/png_apng.npk` (Part 2: APNG) | `PORT-IMG-01..04 -> PORT-IMG-07` | APNG `acTL`/`fcTL`/`fdAT` sequence-checked frame streamer & `NONE`/`BACKGROUND`/`PREVIOUS` + `SOURCE`/`OVER` compositor (`AT-IMG-11`). |
-| `WP-15` | `Stage 1 / Track D` | `TIER-M` | `src/codecs/gif.npk` (Part 1: LZW) | `PORT-IMG-01, PORT-IMG-02 -> NONE` | Iterative 4096-entry variable-width (`2..12`-bit) GIF LZW decoder with sub-block framing & deferred-`CLEAR` safety (`AT-IMG-12`). |
+| `WP-15` | `Stage 1 / Track D` | `TIER-M` | `src/codecs/gif.npk` (Part 1: LZW) | `PORT-IMG-01, PORT-IMG-02 -> NONE` | Iterative 4096-entry variable-width (`2..12`-bit) GIF LZW decoder with sub-block framing & deferred-`CLEAR` safety (`AT-IMG-12`). A stand-in under the section 4.2 rule: once `npkcompress` delivers `PORT-CMP-07`, `gif.npk` calls that codec and this decoder is deleted. |
 | `WP-16` | `Stage 2 / Track D` | `TIER-M` | `src/codecs/gif.npk` (Part 2: GIF87a/89a) | `PORT-IMG-01, PORT-IMG-02 -> PORT-IMG-08` | GIF87a/89a logical screen, global/local palettes, 4-pass interlace, GCE transparency & 4-mode frame disposal compositor (`AT-IMG-12`). |
 | `WP-17` | `Stage 1 / Track D` | `TIER-H` | `src/codecs/jpeg_huff_idct.npk` | `PORT-IMG-01, PORT-IMG-02 -> NONE` | Canonical `DHT` Kraft validator, `FF 00` byte-stuffed entropy reader, `RST0..RST7` resync, and exact 12-mul integer Loeffler 8x8 IDCT (`AT-IMG-13`). |
 | `WP-18` | `Stage 2 / Track D` | `TIER-H` | `src/codecs/jpeg_exif.npk` (Part 1: SOF0 + Exif) | `PORT-IMG-01, PORT-IMG-02, PORT-IMG-04 -> NONE` | Baseline `SOF0` (`4:4:4`, `4:2:2`, `4:2:0`, grayscale, CMYK/YCCK `APP14`) + `[3,1]/4` upsampler + cycle-guarded `II`/`MM` Exif orientation (`1..8`) (`AT-IMG-13`, `AT-IMG-14`). |
@@ -326,8 +328,8 @@ To avoid circular repository dependencies or blocking parallel development while
 | `WP-22` | `Stage 3 / Track E` | `TIER-H` | `src/codecs/webp_vp8_riff.npk` (Part 2: VP8X/ALPH/ANIM) | `PORT-IMG-01, PORT-IMG-02, PORT-IMG-04 -> PORT-IMG-10` | RFC 9649 `RIFF`/`VP8X` extended container, `ALPH` plane unfiltering, `ANIM`/`ANMF` animated WebP compositor (`AT-IMG-15`, `AT-IMG-16`). |
 | `WP-23` | `Stage 2 / Track F` | `TIER-H` | `src/ops/resample.npk` | `PORT-IMG-01, PORT-IMG-02, PORT-IMG-04 -> NONE` | Linear-light `RgbaQ16Linear` separable fixed-point (`Q14` normalized taps) resampler (`Box`, `Bilinear`, `Mitchell`, `Lanczos3`) + mipmap generator (`AT-IMG-17`). |
 | `WP-24` | `Stage 2 / Track F` | `TIER-M` | `src/ops/transform_blit.npk` | `PORT-IMG-01, PORT-IMG-02, PORT-IMG-04 -> PORT-IMG-11` | Lossless Exif `1..8` dihedral orientation transforms, sub-rect crop, 9-slice GUI border blit, Porter-Duff `OVER` linear/premul compositor (`AT-IMG-18`). |
-| `WP-25` | `Stage 2 / Track F` | `TIER-M` | `src/ops/atlas_packer.npk` | `PORT-IMG-01, PORT-IMG-02 -> PORT-IMG-12` | Deterministic Shelf Best-Height-Fit & Guillotine Maximal-Rectangles texture atlas packer with 1-px bleed-guard extrusion (`AT-IMG-19`). |
-| `WP-26` | `Stage 4` | `TIER-M` | `src/api/npkimg_api.npk`, `src/bin/npkimg_cli.npk` | `PORT-IMG-01..12 -> NONE` | Unified facade (`decode_auto`, `decode_into`, `decode_font_bitmap_strike` for `CBDT`/`sbix`, `encode_png`, `encode_qoi`) + standalone CLI (`AT-IMG-20`). |
+| `WP-25` | `Stage 2 / Track F` | `TIER-M` | `src/ops/atlas_packer.npk` | `PORT-IMG-01, PORT-IMG-02 -> NONE` | Deterministic Shelf Best-Height-Fit & Guillotine Maximal-Rectangles texture atlas packer (`AtlasPacker`) with 1-px bleed-guard extrusion (`AT-IMG-19`). |
+| `WP-26` | `Stage 4` | `TIER-M` | `src/api/npkimg_api.npk`, `src/bin/npkimg_cli.npk` | `PORT-IMG-01..11 -> PORT-IMG-12` | Unified facade (`decode_auto`, `decode_into`, `decode_font_bitmap_strike` for `CBDT`/`sbix`, `encode_png`, `encode_qoi`) + standalone CLI (`AT-IMG-20`). |
 | `WP-27` | `Stage 4` | `TIER-H` | `tests/check_npkimg_plan.py`, `tests/differential_oracle.py`, `tests/cve_bomb_regression.py` | `PORT-IMG-01..12 -> NONE` | Full differential oracle sweep (`PngSuite`, QOI benchmark, WebP, JPEG), CVE/bomb suite, `npkc --obligations` + NIKOS `SAFE` signoff (`AT-IMG-21`, `AT-IMG-22`). |
 
 ---
@@ -336,7 +338,7 @@ To avoid circular repository dependencies or blocking parallel development while
 
 | Gate ID | Stage | Concrete Pass / Fail Verification Criterion |
 | :--- | :--- | :--- |
-| `AT-IMG-01` | `Stage 0` | `scripts/verify_seed.sh` compiles `src/bin/npkimg_seed.npk` under `npkc --extra-picky=no-wildx` to zero-libc static ELFs with `-O0 == -O2` exit `0`. |
+| `AT-IMG-01` | `Stage 0` | `scripts/verify_seed.sh` compiles `src/seed/npkimg_seed.npk` under `npkc --extra-picky=no-wildx` to zero-libc static ELFs with `-O0 == -O2` exit `0`. |
 | `AT-IMG-02` | `Stage 0` | `ImgSession` arena quota enforces `max_alloc_bytes` across simultaneous surfaces/scratch buffers and rejects `65535 x 65535 x 4` with `0` heap allocations. |
 | `AT-IMG-03` | `Stage 0` | NIKOS (`SROA -> ikos-pp -> ikos-analyzer`) proves `npk.npkimg_seed.nikos_proof_harness` `SAFE` (`0` unsafe checks, `0` warnings). |
 | `AT-IMG-04` | `Stage 0` | `PORT-IMG-03` `crc32_ieee`, `adler32`, and bounded `inflate` match Python `zlib` 100% across RFC 1951 fixed/dynamic/stored vectors and reject 1-byte overruns. |
@@ -350,7 +352,7 @@ To avoid circular repository dependencies or blocking parallel development while
 | `AT-IMG-12` | `Stage 2` | GIF87a/89a corpus (including 4096-entry deferred-`CLEAR` streams, 4-pass interlace, and CVE-2026-5185 / CVE-2025-31344 OOB frames) passes 0-ULP on valid files and clean `Err*` on malformed inputs. |
 | `AT-IMG-13` | `Stage 2` | Integer Loeffler IDCT matches IJG `jidctint.c` bit-for-bit (`0` difference between `-O0` and `-O2`) across 10,000 random quantized 8x8 blocks. |
 | `AT-IMG-14` | `Stage 2` | Baseline (`SOF0`) & Progressive (`SOF2`) JPEG corpora match `djpeg -dct int` within `<= 1` chroma upsampling LSB; cyclic Exif IFD pointers terminate in `<= 16` hops. |
-| `AT-IMG-15` | `Stage 3` | RFC 9649 `VP8L` lossless corpus matches `libwebp` 1.3.2+ **0-ULP exact**; **CVE-2023-4863** PoC oversubscribed Huffman payload is rejected cleanly at Kraft pre-check. |
+| `AT-IMG-15` | `Stage 3` | RFC 9649 `VP8L` lossless corpus matches `libwebp` 1.3.2+ **0-ULP exact**; **CVE-2023-4863** PoC malformed Huffman payload is rejected cleanly at Kraft pre-check. |
 | `AT-IMG-16` | `Stage 3` | RFC 9649 `VP8` lossy + `VP8X` + `ALPH` + `ANIM`/`ANMF` corpus decodes within `<= 1` LSB of `libwebp` with `0` memory leaks. |
 | `AT-IMG-17` | `Stage 3` | Linear-light resampler preserves mean luminance on 1-px checkerboard mipmaps within `<= 1%` of `0.5` linear (vs sRGB gamma darkening failure) and exhibits `0` half-pixel shift at `1.25x`/`1.5x`/`2.0x`. |
 | `AT-IMG-18` | `Stage 3` | Exif orientations `1..8` compose with inverse transforms to exact identity; Porter-Duff `OVER` obeys associative premultiplied-alpha invariants. |
@@ -361,9 +363,9 @@ To avoid circular repository dependencies or blocking parallel development while
 
 ---
 
-## 7. Live-Verified Phase-0 Seed (`src/bin/npkimg_seed.npk`)
+## 7. Live-Verified Phase-0 Seed (`src/seed/npkimg_seed.npk`)
 
-The following Phase-0 seed was compiled and verified live against `npkc` (`--extra-picky=no-wildx`, `37` obligation rows emitted, static zero-libc ELFs at `-O0` and `-O2` both exiting `0`) and **proven `SAFE` (`0` unsafe checks, `0` warnings)** by NIKOS (`ikos-analyzer` with `var-pack-dbm-congruence`):
+The following Phase-0 seed was compiled and verified live against `npkc` (`--extra-picky=no-wildx`, `37` obligation rows emitted, static zero-libc ELFs at `-O0` and `-O2` both exiting `0`) and NIKOS-clean (`ikos-analyzer` with `var-pack-dbm-congruence`: **`70` checks: `50` ok, `20` unreachable, `0` errors, `0` warnings**). This covers the calls the harness makes with fixed arguments, not every input, and NIKOS does not model Nitpick traps such as `IntOverflow`; discharge `npkc --obligations` for those.
 
 ```nitpick
 // Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkimg (shaglama/npkimg).
@@ -426,7 +428,7 @@ pub func:qoi_color_hash = int64(uint8:r, uint8:g, uint8:b, uint8:a) pure never f
     pass (sum & 63i64);
 };
 
-// Exact rounding premultiplication `(c * a + 127) / 255` via bit-exact `(x + 1 + (x >> 8)) >> 8` identity for x in [0, 65025].
+// Exact rounding premultiplication `round(c * a / 255)` via `t = c*a + 128; (t + (t >> 8)) >> 8`, exact for every c*a in [0, 65025].
 pub func:premul_u8 = uint8(uint8:c, uint8:a) pure never fails {
     uint64:prod = ((c => uint64) * (a => uint64)) + 128u64;
     uint64:res = (prod + (prod >> 8u64)) >> 8u64;
@@ -457,22 +459,23 @@ func:main = int32(cstring[]:argv) {
     exit (raw nikos_proof_harness());
 };
 
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
 func:failsafe = int32(Error:e) {
     pick (e) {
-        (OutOfBounds)       { exit 84i32; },
-        (IntOverflow)       { exit 83i32; },
-        (DivByZero)         { exit 86i32; },
-        (DivOverflow)       { exit 87i32; },
-        (ShiftRange)        { exit 85i32; },
-        (LimitViolated)     { exit 81i32; },
-        (DecreasesViolated) { exit 99i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
         (HeapOom)           { exit 92i32; },
         (HeapBadRequest)    { exit 91i32; },
-        (StackExhausted)    { exit 97i32; },
-        (MachineFault)      { exit 98i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
         (Unreachable)       { exit 95i32; },
         (WildLeak)          { exit 96i32; },
-        (DriverLeak)        { exit 94i32; },
+        (DriverLeak)        { exit 103i32; },
         (*)                 { exit 99i32; }
     }
     exit 9i32;
