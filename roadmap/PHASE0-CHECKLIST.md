@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkimg` (skeleton commit `91ed846d5d1c4a087cf807c65f21792a52e68d6f`)
 - **Ecosystem Build Tier**: `Tier 0` (Linux-only)
-- **Scope**: `28` Work Packages | `12` Frozen Interface Ports | `22` Acceptance Gates
+- **Scope**: `28` Work Packages | `12` Frozen Interface Ports | `24` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKIMG-MASTER-BLUEPRINT.md`
