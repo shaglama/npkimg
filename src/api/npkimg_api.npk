@@ -19,6 +19,7 @@ use "../codecs/netpbm_tga.npk".*;
 use "../codecs/png_apng.npk".*;
 use "../codecs/qoi.npk".*;
 use "../codecs/webp_vp8_riff.npk".*;
+use "../ops/resample.npk".*;
 
 func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, int64:target, RowSink->:k, Budget->:b) never fails {
     pick (f) {
@@ -289,19 +290,59 @@ pub func:import_raw = DecodeResult(ImgSession->:s, PixelFormat:from, int32:w, in
     while (y < rows) decreases (rows - y) {
         fixed uint8[]:line = px[(y * stride)...(y * stride + used)];
         uint8[]:to = out[(y * out_stride)...(y * out_stride + out_used)];
-        if (from == out_format) { drop copy_bytes(to, 0i64, line, 0i64, used); }
-        else if ((from == PixelFormat.Rgba16Unorm) && (out_format == PixelFormat.RgbaQ16Linear)) { drop row_linear_of_16(to, line, n); }
-        else if ((from == PixelFormat.RgbaQ16Linear) && (out_format == PixelFormat.Rgba16Unorm)) { drop row_16_of_linear(to, line, n); }
-        else {
-            drop row_to_rgba8(eight[0i64...(n * 4i64)], line, n, from);
-            drop row_from_rgba8(to, eight[0i64...(n * 4i64)], n, out_format);
-        }
+        drop row_convert(to, line, n, from, out_format, eight[0i64...(n * 4i64)]);
         y = y + 1i64;
     }
     ImageSurface:info = ImageSurface{ id: NO_IMAGE, width: w, height: h, stride_bytes: out_stride =>! int32, format: out_format, cicp: CICP_SRGB,
                                       exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: out_stride * rows };
     ImageId:id = raw session_add(s, info, move(out), buffer_new(0i64));
     pass DecodeResult{ status: is (id.i == NO_IMAGE.i) : ImgStatus.ErrQuotaExceeded : ImgStatus.Ok, image: id, warnings: 0u32 };
+};
+
+// --- Other sizes ------------------------------------------------------------
+
+// A new image of w x h pixels. The filter works in linear light, and R8Unorm is coverage, which is linear as it is. A result as large
+// as the source has its pixels unchanged.
+pub func:resample = DecodeResult(ImgSession->:s, ImageId:src, int32:w, int32:h, ResampleFilter:f, ImageLimits:lim, PixelFormat:out_format) never fails {
+    ImageSurface:info = raw image_surface(s, src);
+    if (info.id.i == NO_IMAGE.i) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
+    ImgStatus:fits = raw check_dims(w => int64, h => int64, lim);
+    if (fits != ImgStatus.Ok) { pass (raw refused(fits)); }
+    Axis:x = raw axis_of(info.width => int64, w => int64, f);
+    Axis:y = raw axis_of(info.height => int64, h => int64, f);
+    int64:stride = raw stride_of(x.to, out_format);
+    Budget:b = raw session_budget(s, lim);
+    if (!((raw charge(@b, stride * y.to)) && (raw charge(@b, raw resample_cost(x, y))))) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
+    if (!(raw spend(@b, raw resample_ticks(x, y)))) { pass (raw refused(ImgStatus.ErrTickBudgetExceeded)); }
+    buffer:out = buffer_new(stride * y.to);
+    drop resample_rows(out[0i64...(stride * y.to)], stride, out_format, raw image_pixels(s, src), info, x, y, f);
+    // The hot spot of a cursor stays on the same place of the picture.
+    int64:hot_x = ((2i64 * (info.hotspot_x => int64) + 1i64) * x.to) / (2i64 * x.from);
+    int64:hot_y = ((2i64 * (info.hotspot_y => int64) + 1i64) * y.to) / (2i64 * y.from);
+    bool:cursor = (info.hotspot_x > 0i16) || (info.hotspot_y > 0i16);
+    ImageSurface:made = ImageSurface{ id: NO_IMAGE, width: w, height: h, stride_bytes: stride =>! int32, format: out_format, cicp: info.cicp,
+                                      exif_orientation: info.exif_orientation, color_flags: info.color_flags & COLOR_NOT_CONVERTED,
+                                      hotspot_x: (is (cursor && (hot_x < 32768i64)) : hot_x : 0i64) =>! int16,
+                                      hotspot_y: (is (cursor && (hot_y < 32768i64)) : hot_y : 0i64) =>! int16, byte_len: stride * y.to };
+    ImageId:id = raw session_add(s, made, move(out), buffer_new(0i64));
+    pass DecodeResult{ status: is (id.i == NO_IMAGE.i) : ImgStatus.ErrQuotaExceeded : ImgStatus.Ok, image: id, warnings: 0u32 };
+};
+
+// The number of mip levels of an image, from its own size down to a single pixel.
+pub func:mip_levels = int64(int32:w, int32:h) pure never fails {
+    int64:side = (is (w > h) : w : h) => int64;
+    int64:n = 1i64;
+    while ((side > 1i64) && (n < 32i64)) decreases (32i64 - n) { side = side >> 1i64; n = n + 1i64; }
+    pass n;
+};
+
+// Level `level` of these: each pixel is the mean light of the area below it in the image itself, not in the level before.
+pub func:mip_level = DecodeResult(ImgSession->:s, ImageId:src, int64:level, ImageLimits:lim, PixelFormat:out_format) never fails {
+    ImageSurface:info = raw image_surface(s, src);
+    if ((level < 0i64) || (level > 31i64)) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
+    int64:w = (info.width => int64) >> level;
+    int64:h = (info.height => int64) >> level;
+    pass (raw resample(s, src, (is (w < 1i64) : 1i64 : w) =>! int32, (is (h < 1i64) : 1i64 : h) =>! int32, ResampleFilter.Box, lim, out_format));
 };
 
 func:unwritten = EncodeResult(ImgStatus:s) pure never fails { pass EncodeResult{ status: s, bytes_written: 0i64 }; };

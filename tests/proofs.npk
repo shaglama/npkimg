@@ -16,6 +16,7 @@ use "../src/codecs/qoi.npk".*;
 use "../src/codecs/webp_vp8l.npk".*;
 use "../src/codecs/webp_vp8.npk".*;
 use "../src/codecs/webp_vp8_riff.npk".*;
+use "../src/ops/resample.npk".*;
 use "../src/contracts/compress_port.npk".{Inflater, ZStep};
 use "./veil.npk".*;
 
@@ -681,4 +682,61 @@ func:failsafe = int32(Error:e) {
         (*)                 { exit 99i32; }
     }
     exit 9i32;
+};
+
+// Other sizes. The tables of taps and the rows of any light, and then the way of the rows through an image with these in place.
+func:rows_of = NIL(int64:from, int64:to, ResampleFilter:f) never fails {
+    Axis:a = raw axis_of(from, to, f);
+    int64:cells = a.to * (a.taps + 1i64);
+    List<int32>:table = raw filled(cells, 0i32);
+    drop tap_table(table[0i64...cells], a, f);
+    buffer:src = buffer_new(a.from * 16i64);
+    drop veil_bytes(src[0i64...(a.from * 16i64)]);
+    buffer:mean = buffer_new(a.mid * 16i64);
+    drop mean_across(mean[0i64...(a.mid * 16i64)], src[0i64...(a.from * 16i64)], a.from, a.mid);
+    List<int64>:sums = raw filled(a.mid * 4i64, 0i64);
+    drop add_row(sums[0i64...(a.mid * 4i64)], mean[0i64...(a.mid * 16i64)], raw veil_int(3i64, 1i64, 99i64), a.mid);
+    drop close_row(mean[0i64...(a.mid * 16i64)], sums[0i64...(a.mid * 4i64)], a.from, a.mid);
+    buffer:row = buffer_new(a.to * 16i64);
+    buffer:sum = buffer_new(a.to * 16i64);
+    drop filter_across(row[0i64...(a.to * 16i64)], mean[0i64...(a.mid * 16i64)], a, table[0i64...cells]);
+    drop add_tap(sum[0i64...(a.to * 16i64)], row[0i64...(a.to * 16i64)], (raw veil_int(3i64, 0i64, 99i64)) =>! int32, a.to);
+    drop limit_row(sum[0i64...(a.to * 16i64)], a.to);
+    pass NIL;
+};
+pub func:resample_larger_harness = int32() never fails {
+    drop rows_of(5i64, 7i64, ResampleFilter.Box);
+    drop rows_of(5i64, 7i64, ResampleFilter.Bilinear);
+    drop rows_of(5i64, 7i64, ResampleFilter.Mitchell);
+    drop rows_of(5i64, 7i64, ResampleFilter.Lanczos3);
+    drop rows_of(1i64, 4i64, ResampleFilter.Lanczos3);
+    pass 0i32;
+};
+pub func:resample_smaller_harness = int32() never fails {
+    drop rows_of(7i64, 5i64, ResampleFilter.Box);
+    drop rows_of(7i64, 3i64, ResampleFilter.Bilinear);
+    drop rows_of(18i64, 2i64, ResampleFilter.Mitchell);
+    drop rows_of(9i64, 4i64, ResampleFilter.Lanczos3);
+    pass 0i32;
+};
+
+func:sized = NIL(int64:w, int64:h, ResampleFilter:f, PixelFormat:from, PixelFormat:to) never fails {
+    ImageSurface:info = raw surface(from);
+    buffer:px = buffer_new(info.byte_len);
+    drop veil_bytes(px[0i64...info.byte_len]);
+    int64:stride = raw stride_of(w, to);
+    buffer:out = buffer_new(stride * h);
+    drop resample_rows(out[0i64...(stride * h)], stride, to, px[0i64...info.byte_len], info, raw axis_of(5i64, w, f), raw axis_of(3i64, h, f), f);
+    pass NIL;
+};
+pub func:resample_harness = int32() never fails {
+    drop sized(7i64, 4i64, ResampleFilter.Mitchell, PixelFormat.Bgra8Premul, PixelFormat.Bgra8Premul);
+    drop sized(2i64, 2i64, ResampleFilter.Lanczos3, PixelFormat.R8Unorm, PixelFormat.Rgb8Srgb);
+    pass 0i32;
+};
+pub func:resample_box_harness = int32() never fails {
+    drop sized(2i64, 2i64, ResampleFilter.Box, PixelFormat.R8Unorm, PixelFormat.R8Unorm);
+    drop sized(7i64, 4i64, ResampleFilter.Box, PixelFormat.Rgba16Unorm, PixelFormat.RgbaQ16Linear);
+    drop sized(5i64, 3i64, ResampleFilter.Box, PixelFormat.RgbaQ16Linear, PixelFormat.Rgba16Unorm);
+    pass 0i32;
 };

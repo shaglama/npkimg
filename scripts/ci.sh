@@ -66,6 +66,7 @@ step "WP-20 lossless WebP (AT-IMG-15)" python3 -B tests/wp20_webp_lossless.py
 step "WP-21 lossy WebP (AT-IMG-16)" python3 -B tests/wp21_webp_lossy.py
 step "WP-22 extended and animated WebP (AT-IMG-16)" python3 -B tests/wp22_webp_container.py
 step "row sink: orientation, reduction and formats" python3 -B tests/wp23_sink.py
+step "WP-23 images in other sizes (AT-IMG-17)" python3 -B tests/wp23_resample.py
 if (( has_nikos )); then
     step "proofs: every codec with a file of any bytes" python3 -B tests/proofs.py
 fi

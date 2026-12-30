@@ -3,6 +3,7 @@ mod:images;
 // The facade, for all drivers that decode or encode files. The first number of a case is what is done:
 //   decode FORMAT: out format, reduction, whether to turn it upright, the quota in bytes (0 = the default), the icon's size
 //   encode FORMAT: pixel format, width, height, an option of the encoder. The bytes are rows without gaps
+//   resample FILTER: pixel format, out format, width, height, new width, new height. With the filter "Mip" the new width is the level
 //   import: pixel format, out format, width, height, gap between rows
 // An image is answered as status, width, height, warnings with the hotspot above them, and rows without gaps.
 use "../src/api/npkimg_api.npk".*;
@@ -85,6 +86,28 @@ func:encode = NIL(ImgSession->:s, ImgFormat:f, int64[6]:n, fixed uint8[]:src) ne
     pass NIL;
 };
 
+func:filter_of = ResampleFilter(string:name) never fails {
+    if (string_equals(name, "Bilinear")) { pass ResampleFilter.Bilinear; }
+    if (string_equals(name, "Mitchell")) { pass ResampleFilter.Mitchell; }
+    if (string_equals(name, "Lanczos3")) { pass ResampleFilter.Lanczos3; }
+    pass ResampleFilter.Box;
+};
+
+func:scale = NIL(ImgSession->:s, string:filter, int64[6]:n, fixed uint8[]:src) never fails {
+    PixelFormat:from = PIXELS[n[0i64]];
+    int32:stride = (n[2i64] * (raw bytes_per_pixel(from))) =>! int32;
+    ImageLimits:lim = DEFAULT_GUI_IMAGE_LIMITS;
+    ImageId:id = (raw import_raw(s, from, n[2i64] =>! int32, n[3i64] =>! int32, stride, src, lim, from)).image;
+    // Beyond the two images it needs little
+    lim.max_alloc_bytes = s.held + (raw stride_of(n[4i64], PIXELS[n[1i64]])) * n[5i64] + 4194304i64;
+    DecodeResult:r = is (string_equals(filter, "Mip")) : (raw mip_level(s, id, n[4i64], lim, PIXELS[n[1i64]]))
+                                                       : (raw resample(s, id, n[4i64] =>! int32, n[5i64] =>! int32, raw filter_of(filter), lim, PIXELS[n[1i64]]));
+    drop image_release(s, id);
+    drop show(s, r);
+    drop image_release(s, r.image);
+    pass NIL;
+};
+
 // anim: out format, the quota, how often to go through it, and how many frames at most. Answers with status, width, height and
 // frames, the loop count after that as a number, then for each frame its delay, whether it is the last, and its rows.
 func:play = NIL(ImgSession->:s, int64[6]:n, fixed uint8[]:src) never fails {
@@ -148,6 +171,7 @@ func:main = int32(cstring[]:argv) {
         else if (string_equals(what, "encode")) { drop encode(@s, f, c.n, src); }
         else if (string_equals(what, "anim"))   { drop play(@s, c.n, src); }
         else if (string_equals(what, "probe"))  { drop probe(src); }
+        else if (string_equals(what, "resample")) { drop scale(@s, raw arg(argv, 2i64), c.n, src); }
         else {
             PixelFormat:from = PIXELS[c.n[0i64]];
             int64:stride = c.n[2i64] * (raw bytes_per_pixel(from)) + c.n[4i64];

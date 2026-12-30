@@ -1,0 +1,339 @@
+mod:resample;
+
+// Images in another size. Pixels are weighed in premultiplied linear light: a fine pattern keeps its brightness, and transparent pixels
+// give nothing of their colour to others. One row comes after the other, and memory holds as many of them as the filter is high.
+use "../session/img_session.npk".*;
+use "../session/byte_cursor.npk".*;
+use "../color/premul_swizzle.npk".*;
+use "./lanczos_lut.npk".{LANCZOS3};
+
+// How an axis gets from `from` samples to `to`. A large reduction begins with averages of whole areas, which leave `mid` samples, so
+// the filter that follows has few taps. The filter Box is these averages and nothing else: each sample counts by how much of it lies
+// under the new one.
+#[derive(Copy)]
+pub struct:Axis = { int64:from; int64:mid; int64:to; int64:taps; };
+
+// How far a filter reaches to each side, in samples of the larger size
+func:reach = int64(ResampleFilter:f) pure never fails {
+    pass (is (f == ResampleFilter.Lanczos3) : 3i64 : (is (f == ResampleFilter.Mitchell) : 2i64 : 1i64));
+};
+
+// The taps that are needed inside of the image and outside
+func:span = int64(Axis:a, ResampleFilter:f) never fails {
+    pass ((2i64 * (raw reach(f)) * (is (a.mid > a.to) : a.mid : a.to) + a.to - 1i64) / a.to);
+};
+
+pub func:axis_of = Axis(int64:from, int64:to, ResampleFilter:f) never fails {
+    if ((f == ResampleFilter.Box) || (from == to)) { pass Axis{ from: from, mid: to, to: to, taps: 1i64 }; }
+    Axis:a = Axis{ from: from, mid: (is (from > to * 8i64) : (to * 4i64) : from), to: to, taps: 1i64 };
+    int64:taps = raw span(a, f);
+    a.taps = is (taps > a.mid) : a.mid : taps;
+    pass a;
+};
+
+// --- Taps ------------------------------------------------------------------
+
+fixed int64:ONE = 1048576i64;           // of a distance
+
+// The weight at a distance, in any unit: what counts is a weight's part of the sum.
+func:weight = int64(ResampleFilter:f, int64:u) never fails {
+    if ((u < 0i64) || (u >= 3i64 * ONE)) { pass 0i64; }
+    pick (f) {
+        (ResampleFilter.Mitchell) {     // B = C = 1/3, times 18
+            int64:s = (u * u) >> 20i64;
+            int64:c = (s * u) >> 20i64;
+            if (u < ONE) { pass (21i64 * c - 36i64 * s + 16i64 * ONE); }
+            pass (is (u < 2i64 * ONE) : (36i64 * s - 7i64 * c - 60i64 * u + 32i64 * ONE) : 0i64);
+        },
+        (ResampleFilter.Lanczos3) {
+            int64:k = u >> 12i64;
+            int64:v = LANCZOS3[k] => int64;
+            pass (v * 4096i64 + ((LANCZOS3[k + 1i64] => int64) - v) * (u & 4095i64));
+        },
+        (*) { pass (is (u < ONE) : (ONE - u) : 0i64); }
+    }
+};
+
+func:within = int64(int64:v, int64:most) pure never fails { pass (is (v < 0i64) : 0i64 : (is (v > most) : most : v)); };
+
+// For each sample of the result the place of its first tap, and then the weights, which add up to 16384. A tap outside of the image has
+// the sample at its edge. Both ends of the axis get the same weights, in opposite order.
+pub func:tap_table = NIL(int32[]:table, Axis:a, ResampleFilter:f) never fails {
+    if (a.mid == a.to) {
+        int64:n = 0i64;
+        while (n < a.to) decreases (a.to - n) { table[n * 2i64] = n =>! int32; table[n * 2i64 + 1i64] = 16384i32; n = n + 1i64; }
+        pass NIL;
+    }
+    int64:wide = is (a.mid > a.to) : a.mid : a.to;
+    int64:count = raw span(a, f);
+    int64:cell = 2i64 * a.to;                                       // a sample of the source, in the units of the distances below
+    List<int64>:w = raw filled(a.taps, 0i64);
+    int64:i = 0i64;
+    while (i < a.to) decreases (a.to - i) {
+        int64:middle = (2i64 * i + 1i64) * a.mid;
+        int64:edge = middle - 2i64 * (raw reach(f)) * wide + a.to;
+        int64:low = is (edge < 0i64) : (0i64 - (cell - 1i64 - edge) / cell) : (edge / cell);
+        int64:first = raw within(low, a.mid - a.taps);
+        int64:sum = 0i64;
+        int64:k = 0i64;
+        while (k < a.taps) decreases (a.taps - k) { w[k] = 0i64; k = k + 1i64; }
+        k = 0i64;
+        while (k < count) decreases (count - k) {
+            int64:off = (2i64 * (low + k) + 1i64) * a.to - middle;
+            int64:v = raw weight(f, ((is (off < 0i64) : (0i64 - off) : off) << 20i64) / (2i64 * wide));
+            int64:tap = raw within((raw within(low + k, a.mid - 1i64)) - first, a.taps - 1i64);
+            w[tap] = w[tap] + v;
+            sum = sum + v;
+            k = k + 1i64;
+        }
+        if (sum <= 0i64) { sum = 1i64; }
+        int64:at = i * (a.taps + 1i64);
+        int64:rest = 16384i64;
+        table[at] = first =>! int32;
+        k = 0i64;
+        while (k < a.taps) decreases (a.taps - k) {
+            int64:v = w[k];
+            int64:part = ((is (v < 0i64) : (0i64 - v) : v) * 32768i64 + sum) / (2i64 * sum);
+            if (v < 0i64) { part = 0i64 - part; }
+            table[at + 1i64 + k] = part =>! int32;
+            rest = rest - part;
+            k = k + 1i64;
+        }
+        // What rounding has left goes to the sample in the middle, or to the two that are next to it. An odd one goes outwards, so that both
+        // ends stay alike.
+        int64:one = at + 1i64 + (raw within((middle - 1i64) / cell - first, a.taps - 1i64));
+        int64:two = at + 1i64 + (raw within(middle / cell - first, a.taps - 1i64));
+        int64:half = rest / 2i64;
+        bool:late = 2i64 * i + 1i64 > a.to;
+        table[one] = table[one] + ((is (late) : half : (rest - half)) =>! int32);
+        table[two] = table[two] + ((is (late) : (rest - half) : half) =>! int32);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Rows of RgbaQ16Linear -------------------------------------------------
+
+// Averages of `from` pixels, each over from / to of them.
+pub func:mean_across = NIL(uint8[]:dst, fixed uint8[]:src, int64:from, int64:to) never fails {
+    if (from == to) { drop copy_bytes(dst, 0i64, src, 0i64, to * 16i64); pass NIL; }
+    int64:i = 0i64;
+    int64:j = 0i64;
+    int64:left = to;                    // of source pixel j. All are `to` long, and those of the result `from`
+    int64:half = from >> 1i64;
+    while (i < to) decreases (to - i) {
+        if ((left >= from) && (j < from)) {                         // it lies inside of one
+            drop store_q16(dst, i * 16i64, raw load_q16(src, j * 16i64));
+            left = left - from;
+            if (left <= 0i64) { left = to; j = j + 1i64; }
+            i = i + 1i64;
+            continue;
+        }
+        int64:r = half;
+        int64:g = half;
+        int64:b = half;
+        int64:a = half;
+        int64:room = from;
+        while ((room > 0i64) && (j < from)) decreases room {
+            int64:step = is (left < room) : left : room;
+            if (step < 1i64) { step = 1i64; }
+            simd<int32, 4>:v = raw load_q16(src, j * 16i64);
+            r = r + step * (v[0i64] => int64);
+            g = g + step * (v[1i64] => int64);
+            b = b + step * (v[2i64] => int64);
+            a = a + step * (v[3i64] => int64);
+            room = room - step;
+            left = left - step;
+            if (left <= 0i64) { left = to; j = j + 1i64; }
+        }
+        simd<int32, 4>:mean = simd((r / from) =>! int32, (g / from) =>! int32, (b / from) =>! int32, (a / from) =>! int32);
+        drop store_q16(dst, i * 16i64, mean);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Adds a row to the sums of a row of averages.
+pub func:add_row = NIL(int64[]:sums, fixed uint8[]:row, int64:step, int64:n) never fails {
+    int64:x = 0i64;
+    while (x < n) decreases (n - x) {
+        simd<int32, 4>:v = raw load_q16(row, x * 16i64);
+        int64:at = x * 4i64;
+        sums[at] = sums[at] + step * (v[0i64] => int64);
+        sums[at + 1i64] = sums[at + 1i64] + step * (v[1i64] => int64);
+        sums[at + 2i64] = sums[at + 2i64] + step * (v[2i64] => int64);
+        sums[at + 3i64] = sums[at + 3i64] + step * (v[3i64] => int64);
+        x = x + 1i64;
+    }
+    pass NIL;
+};
+
+// Divides them, and begins the next ones.
+pub func:close_row = NIL(uint8[]:dst, int64[]:sums, int64:from, int64:n) never fails {
+    if (from <= 0i64) { pass NIL; }
+    int64:half = from >> 1i64;
+    int64:x = 0i64;
+    while (x < n) decreases (n - x) {
+        int64:at = x * 4i64;
+        simd<int32, 4>:mean = simd(((sums[at] + half) / from) =>! int32, ((sums[at + 1i64] + half) / from) =>! int32,
+                                   ((sums[at + 2i64] + half) / from) =>! int32, ((sums[at + 3i64] + half) / from) =>! int32);
+        drop store_q16(dst, x * 16i64, mean);
+        sums[at] = 0i64;
+        sums[at + 1i64] = 0i64;
+        sums[at + 2i64] = 0i64;
+        sums[at + 3i64] = 0i64;
+        x = x + 1i64;
+    }
+    pass NIL;
+};
+
+// The taps of a row. Results may lie a little outside of 0 to 65536 until limit_row.
+pub func:filter_across = NIL(uint8[]:dst, fixed uint8[]:src, Axis:a, fixed int32[]:table) never fails {
+    if (a.mid == a.to) { drop copy_bytes(dst, 0i64, src, 0i64, a.to * 16i64); pass NIL; }
+    int64:x = 0i64;
+    while (x < a.to) decreases (a.to - x) {
+        int64:at = x * (a.taps + 1i64);
+        int64:first = raw within(table[at] => int64, a.mid - a.taps);
+        simd<int32, 4>:sum = simd(8192i32);
+        int64:k = 0i64;
+        while (k < a.taps) decreases (a.taps - k) {
+            sum = sum +% (raw load_q16(src, (first + k) * 16i64)) *% simd(table[at + 1i64 + k]);
+            k = k + 1i64;
+        }
+        drop store_q16(dst, x * 16i64, sum >> simd(14i32));
+        x = x + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:add_tap = NIL(uint8[]:sums, fixed uint8[]:row, int32:by, int64:n) never fails {
+    simd<int32, 4>:w = simd(by);
+    int64:x = 0i64;
+    while (x < n) decreases (n - x) {
+        drop store_q16(sums, x * 16i64, (raw load_q16(sums, x * 16i64)) +% (raw load_q16(row, x * 16i64)) *% w);
+        x = x + 1i64;
+    }
+    pass NIL;
+};
+
+// Ends the sums of add_tap: coverage from 0 to 65536, and no colour above its coverage.
+pub func:limit_row = NIL(uint8[]:row, int64:n) never fails {
+    simd<int32, 4>:ones = simd(-1i32);
+    int64:x = 0i64;
+    while (x < n) decreases (n - x) {
+        simd<int32, 4>:v = ((raw load_q16(row, x * 16i64)) +% simd(8192i32)) >> simd(14i32);
+        v = v & ((v >> simd(31i32)) ^ ones);
+        simd<int32, 4>:most = simd(is (v[3i64] > 65536i32) : 65536i32 : v[3i64]);
+        simd<int32, 4>:over = v -% most;
+        drop store_q16(row, x * 16i64, v -% (over & ((over >> simd(31i32)) ^ ones)));
+        x = x + 1i64;
+    }
+    pass NIL;
+};
+
+// A row of the source in light. R8Unorm is coverage, which is light already.
+func:light_row = NIL(uint8[]:dst, fixed uint8[]:src, int64:n, PixelFormat:f, uint8[]:eight) never fails {
+    if (f != PixelFormat.R8Unorm) { drop row_to_light(dst, src, n, f, eight); pass NIL; }
+    int64:x = 0i64;
+    while (x < n) decreases (n - x) {
+        int32:v = (raw alpha_q16(src[x])) =>! int32;
+        simd<int32, 4>:p = simd(v, v, v, 65536i32);
+        drop store_q16(dst, x * 16i64, p);
+        x = x + 1i64;
+    }
+    pass NIL;
+};
+
+func:finish_row = NIL(uint8[]:dst, uint8[]:light, int64:n, PixelFormat:from, PixelFormat:to, uint8[]:eight) never fails {
+    if (from != PixelFormat.R8Unorm) { drop row_from_light(dst, light, n, to, eight); pass NIL; }
+    int64:x = 0i64;
+    while (x < n) decreases (n - x) {
+        light[x] = raw alpha_u8((raw load_q16(light, x * 16i64))[0i64] =>! uint32);        // never beyond what is still to be read
+        x = x + 1i64;
+    }
+    drop row_convert(dst, light, n, from, to, eight);
+    pass NIL;
+};
+
+// --- Images ----------------------------------------------------------------
+
+// The bytes that resample_rows allocates.
+pub func:resample_cost = int64(Axis:x, Axis:y) never fails {
+    int64:wider = is (x.from > x.to) : x.from : x.to;
+    pass (wider * 4i64 + (x.from + 2i64 * x.mid + x.to * (y.taps + 1i64)) * 16i64 + x.mid * 32i64 + (x.to * (x.taps + 1i64) + y.to * (y.taps + 1i64)) * 4i64);
+};
+
+pub func:resample_ticks = int64(Axis:x, Axis:y) never fails { pass (x.from * y.from + x.to * (y.mid * x.taps + y.to * y.taps)); };
+
+// Fills `out`, whose rows are `stride` apart, with the pixels of `px`, of which `info` tells the size and format.
+pub func:resample_rows = NIL(uint8[]:out, int64:stride, PixelFormat:format, fixed uint8[]:px, ImageSurface:info, Axis:ax, Axis:ay, ResampleFilter:f) never fails {
+    int64:from_stride = info.stride_bytes => int64;
+    int64:from_used = ax.from * (raw bytes_per_pixel(info.format));
+    int64:used = ax.to * (raw bytes_per_pixel(format));
+    buffer:eight = buffer_new((is (ax.from > ax.to) : ax.from : ax.to) * 4i64);
+    int64:i = 0i64;
+    if ((ax.from == ax.to) && (ay.from == ay.to)) {
+        while (i < ay.to) decreases (ay.to - i) {
+            drop row_convert(out[(i * stride)...(i * stride + used)], px[(i * from_stride)...(i * from_stride + from_used)], ax.to, info.format, format,
+                             eight[0i64...(ax.to * 4i64)]);
+            i = i + 1i64;
+        }
+        pass NIL;
+    }
+    int64:line = ax.to * 16i64;
+    buffer:light = buffer_new(ax.from * 16i64);
+    buffer:mean = buffer_new(ax.mid * 16i64);                       // a row of the source, across
+    buffer:both = buffer_new(ax.mid * 16i64);                       // and with those below
+    List<int64>:sums = raw filled(ax.mid * 4i64, 0i64);
+    buffer:rows = buffer_new(line * ay.taps);                       // the last ones, row n in place n modulo their number
+    buffer:sum = buffer_new(line);
+    List<int32>:across = raw filled(ax.to * (ax.taps + 1i64), 0i32);
+    List<int32>:down = raw filled(ay.to * (ay.taps + 1i64), 0i32);
+    drop tap_table(across[0i64...(ax.to * (ax.taps + 1i64))], ax, f);
+    drop tap_table(down[0i64...(ay.to * (ay.taps + 1i64))], ay, f);
+
+    int64:have = 0i64;                  // rows that were made for the taps
+    int64:y = 0i64;                     // the row of the source that is next, and how much is left of the one before it
+    int64:left = 0i64;
+    while (i < ay.to) decreases (ay.to - i) {
+        int64:at = i * (ay.taps + 1i64);
+        int64:first = raw within(down[at] => int64, ay.mid - ay.taps);
+        while (have < first + ay.taps) decreases (first + ay.taps - have) {
+            int64:room = ay.from;
+            bool:whole = false;
+            while ((room > 0i64) && ((left > 0i64) || (y < ay.from))) decreases room {
+                if (left <= 0i64) {
+                    drop light_row(light[0i64...(ax.from * 16i64)], px[(y * from_stride)...(y * from_stride + from_used)], ax.from, info.format,
+                                   eight[0i64...(ax.from * 4i64)]);
+                    drop mean_across(mean[0i64...(ax.mid * 16i64)], light[0i64...(ax.from * 16i64)], ax.from, ax.mid);
+                    y = y + 1i64;
+                    left = ay.mid;
+                }
+                whole = left >= ay.from && room == ay.from;         // it is all that the new row needs
+                int64:step = is (left < room) : left : room;
+                if (!whole) { drop add_row(sums[0i64...(ax.mid * 4i64)], mean[0i64...(ax.mid * 16i64)], step, ax.mid); }
+                room = room - step;
+                left = left - step;
+            }
+            int64:slot = (have % ay.taps) * line;
+            if (whole) {
+                drop filter_across(rows[slot...(slot + line)], mean[0i64...(ax.mid * 16i64)], ax, across[0i64...(ax.to * (ax.taps + 1i64))]);
+            } else {
+                drop close_row(both[0i64...(ax.mid * 16i64)], sums[0i64...(ax.mid * 4i64)], ay.from, ax.mid);
+                drop filter_across(rows[slot...(slot + line)], both[0i64...(ax.mid * 16i64)], ax, across[0i64...(ax.to * (ax.taps + 1i64))]);
+            }
+            have = have + 1i64;
+        }
+        drop fill_bytes(sum[0i64...line], 0u8);
+        int64:k = 0i64;
+        while (k < ay.taps) decreases (ay.taps - k) {
+            int64:slot = ((first + k) % ay.taps) * line;
+            drop add_tap(sum[0i64...line], rows[slot...(slot + line)], down[at + 1i64 + k], ax.to);
+            k = k + 1i64;
+        }
+        drop limit_row(sum[0i64...line], ax.to);
+        drop finish_row(out[(i * stride)...(i * stride + used)], sum[0i64...line], ax.to, info.format, format, eight[0i64...(ax.to * 4i64)]);
+        i = i + 1i64;
+    }
+    pass NIL;
+};

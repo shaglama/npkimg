@@ -150,6 +150,7 @@ func:q16_of = simd<int32, 4>(uint32:r, uint32:g, uint32:b, uint32:a) pure never 
 // The light of a colour without its coverage.
 func:straight = uint32(int32:c, uint64:a) pure never fails {
     uint64:v = (is (c < 0i32) : 0i32 : c) =>! uint64;
+    if (a == 65536u64) { pass (is (v > 65536u64) : 65536u32 : (v =>! uint32)); }
     if (a == 0u64) { pass 0u32; }
     uint64:s = ((v << 16u64) +% (a >> 1u64)) / a;
     pass (is (s > 65536u64) : 65536u32 : (s =>! uint32));
@@ -287,5 +288,32 @@ pub func:row_16_of_linear = NIL(uint8[]:dst, fixed uint8[]:src, int64:n) never f
         drop store_u16(dst, at + 6i64, a - (is (a > 32767u32) : 1u32 : 0u32));
         i = i + 1i64;
     }
+    pass NIL;
+};
+
+// n pixels of any format to RgbaQ16Linear, and back. `eight` has room for them in 4 bytes each.
+pub func:row_to_light = NIL(uint8[]:dst, fixed uint8[]:src, int64:n, PixelFormat:f, uint8[]:eight) never fails {
+    if (f == PixelFormat.RgbaQ16Linear) { drop copy_bytes(dst, 0i64, src, 0i64, n * 16i64); pass NIL; }
+    if (f == PixelFormat.Rgba16Unorm) { drop row_linear_of_16(dst, src, n); pass NIL; }
+    drop row_to_rgba8(eight, src, n, f);
+    drop row_from_rgba8(dst, eight, n, PixelFormat.RgbaQ16Linear);
+    pass NIL;
+};
+
+pub func:row_from_light = NIL(uint8[]:dst, fixed uint8[]:light, int64:n, PixelFormat:f, uint8[]:eight) never fails {
+    if (f == PixelFormat.RgbaQ16Linear) { drop copy_bytes(dst, 0i64, light, 0i64, n * 16i64); pass NIL; }
+    if (f == PixelFormat.Rgba16Unorm) { drop row_16_of_linear(dst, light, n); pass NIL; }
+    drop row_to_rgba8(eight, light, n, PixelFormat.RgbaQ16Linear);
+    drop row_from_rgba8(dst, eight, n, f);
+    pass NIL;
+};
+
+// Between any two formats. Of 16 bits a sample, only what the other format has no room for is lost.
+pub func:row_convert = NIL(uint8[]:dst, fixed uint8[]:src, int64:n, PixelFormat:from, PixelFormat:to, uint8[]:eight) never fails {
+    if (from == to) { drop copy_bytes(dst, 0i64, src, 0i64, n * (raw bytes_per_pixel(to))); pass NIL; }
+    if ((from == PixelFormat.Rgba16Unorm) && (to == PixelFormat.RgbaQ16Linear)) { drop row_linear_of_16(dst, src, n); pass NIL; }
+    if ((from == PixelFormat.RgbaQ16Linear) && (to == PixelFormat.Rgba16Unorm)) { drop row_16_of_linear(dst, src, n); pass NIL; }
+    drop row_to_rgba8(eight, src, n, from);
+    drop row_from_rgba8(dst, eight, n, to);
     pass NIL;
 };

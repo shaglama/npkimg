@@ -143,18 +143,9 @@ func:close_block = NIL(RowSink->:k) never fails {
     int64:y = k.block;
     int64:m = k.small_w;
     int64:bytes = m * (raw bytes_per_pixel(k.format));
-    if (k.format == PixelFormat.RgbaQ16Linear) {
-        drop copy_bytes(k.line[0i64...bytes], 0i64, k.sums[0i64...bytes], 0i64, bytes);
-        drop turn_line(k, y);
-    } else if (k.format == PixelFormat.Rgba16Unorm) {
-        drop row_16_of_linear(k.line[0i64...bytes], k.sums[0i64...(m * 16i64)], m);
-        drop turn_line(k, y);
-    } else {
-        // `narrow` is at least as long as the reduced row
-        drop row_to_rgba8(k.narrow[0i64...(m * 4i64)], k.sums[0i64...(m * 16i64)], m, PixelFormat.RgbaQ16Linear);
-        drop row_from_rgba8(k.line[0i64...bytes], k.narrow[0i64...(m * 4i64)], m, k.format);
-        drop turn_line(k, y);
-    }
+    // `narrow` is at least as long as the reduced row
+    drop row_from_light(k.line[0i64...bytes], k.sums[0i64...(m * 16i64)], m, k.format, k.narrow[0i64...(m * 4i64)]);
+    drop turn_line(k, y);
     drop fill_bytes(k.sums[0i64...k.sums.len], 0u8);
     k.block_rows = 0i64;
     pass NIL;
