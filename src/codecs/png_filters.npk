@@ -1,0 +1,187 @@
+mod:png_filters;
+
+// The five filters of PNG, both ways, and the seven passes of Adam7. Rows lie in one buffer, so a row and the one above
+// it are two places in the same view.
+use "../session/byte_cursor.npk".*;
+
+// --- Adam7 -----------------------------------------------------------------
+
+fixed int64[7]:X0 = [0i64, 4i64, 0i64, 2i64, 0i64, 1i64, 0i64];
+fixed int64[7]:Y0 = [0i64, 0i64, 4i64, 0i64, 2i64, 0i64, 1i64];
+fixed int64[7]:LOG_DX = [3i64, 3i64, 2i64, 2i64, 1i64, 1i64, 0i64];      // every 8th column, every 4th and so on
+fixed int64[7]:LOG_DY = [3i64, 3i64, 3i64, 2i64, 2i64, 1i64, 1i64];
+
+#[derive(Copy)]
+pub struct:AdamPass = { int64:x0; int64:y0; int64:log_dx; int64:log_dy; int64:w; int64:h; };
+
+// Pass p (0 to 6) of an image of w x h pixels. A pass can be empty, and then the file has nothing of it.
+pub func:adam_pass = AdamPass(int64:p, int64:w, int64:h) never fails {
+    int64:lx = LOG_DX[p];
+    int64:ly = LOG_DY[p];
+    pass AdamPass{ x0: X0[p], y0: Y0[p], log_dx: lx, log_dy: ly,
+                   w: (w + (1i64 << lx) - 1i64 - X0[p]) >> lx, h: (h + (1i64 << ly) - 1i64 - Y0[p]) >> ly };
+};
+
+// Bytes of a row of n pixels with `bits` bits each, without its filter byte. It is always the depth of the file that
+// counts here, never that of the output: CVE-2025-65018.
+pub func:row_size = int64(int64:n, int64:bits) pure never fails { pass ((n * bits + 7i64) >> 3i64); };
+
+// Bytes of all filtered rows of an image or a frame.
+pub func:filtered_size = int64(int64:w, int64:h, int64:bits, bool:interlaced) never fails {
+    if (!interlaced) { pass (h * (1i64 + (raw row_size(w, bits)))); }
+    int64:sum = 0i64;
+    int64:p = 0i64;
+    while (p < 7i64) decreases (7i64 - p) {
+        AdamPass:a = raw adam_pass(p, w, h);
+        if ((a.w > 0i64) && (a.h > 0i64)) { sum = sum + a.h * (1i64 + (raw row_size(a.w, bits))); }
+        p = p + 1i64;
+    }
+    pass sum;
+};
+
+// No interlaced image has more: at most two rows of the passes for each of its own and seven more, and each may waste a byte.
+pub func:laced_most = int64(int64:w, int64:h, int64:bits) pure never fails { pass (((w * h * bits) >> 3i64) + 4i64 * h + 15i64); };
+
+// --- Filters ---------------------------------------------------------------
+
+// The one of a (left), b (above) and c (above left) that is nearest to a + b - c. On a tie a goes before b, and b before c.
+pub func:paeth = uint32(uint32:a, uint32:b, uint32:c) pure never fails {
+    int32:ia = a =>! int32;
+    int32:ib = b =>! int32;
+    int32:ic = c =>! int32;
+    int32:pa = ib -% ic;
+    int32:pb = ia -% ic;
+    int32:pc = pa +% pb;
+    pa = is (pa < 0i32) : (0i32 -% pa) : pa;
+    pb = is (pb < 0i32) : (0i32 -% pb) : pb;
+    pc = is (pc < 0i32) : (0i32 -% pc) : pc;
+    if ((pa <= pb) && (pa <= pc)) { pass a; }
+    pass (is (pb <= pc) : b : c);
+};
+
+// Four bytes at a time in a word: their sums, and the means of two, rounded down.
+func:add4 = uint32(uint32:a, uint32:b) pure never fails {
+    pass (((a & 2139062143u32) +% (b & 2139062143u32)) ^ ((a ^ b) & 2155905152u32));
+};
+func:mean4 = uint32(uint32:a, uint32:b) pure never fails { pass ((a & b) +% (((a ^ b) & 4278124286u32) >> 1u32)); };
+
+func:unfilter_up = NIL(uint8[]:rows, int64:at, int64:above, int64:n) never fails {
+    int64:i = 0i64;
+    while (n - i >= 16i64) decreases (n - i) {
+        drop store_x16(rows, at + i, (raw load_x16(rows, at + i)) +% (raw load_x16(rows, above + i)));
+        i = i + 16i64;
+    }
+    while (i < n) decreases (n - i) { rows[at + i] = rows[at + i] +% rows[above + i]; i = i + 1i64; }
+    pass NIL;
+};
+
+// Pixels of 4 or 8 bytes, a word at a time. `step` is the size of a pixel.
+func:unfilter_words = NIL(uint8[]:rows, int64:at, int64:above, int64:n, int64:step, bool:mean) never fails {
+    int64:i = 0i64;
+    while (n - i >= 4i64) decreases (n - i) {
+        uint32:a = is (i >= step) : (raw load_le32(rows, at + i - step)) : 0u32;
+        if (mean) { a = raw mean4(a, raw load_le32(rows, above + i)); }
+        drop store_le32(rows, at + i, raw add4(raw load_le32(rows, at + i), a));
+        i = i + 4i64;
+    }
+    pass NIL;
+};
+
+// The rest: a byte at a time, for pixels of any size.
+func:unfilter_bytes = NIL(uint8[]:rows, int64:at, int64:above, int64:n, int64:step, int64:filter) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:a = is (i >= step) : (rows[at + i - step] => uint32) : 0u32;
+        uint32:p = a;
+        if (filter == 3i64) { p = (a +% (rows[above + i] => uint32)) >> 1u32; }
+        else if (filter == 4i64) { p = raw paeth(a, rows[above + i] => uint32, is (i >= step) : (rows[above + i - step] => uint32) : 0u32); }
+        rows[at + i] = ((rows[at + i] => uint32) +% p) =>! uint8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Paeth for pixels of 3 or 4 bytes: the neighbours stay in registers.
+func:unfilter_paeth = NIL(uint8[]:rows, int64:at, int64:above, int64:n, int64:step) never fails {
+    uint32:a0 = 0u32; uint32:a1 = 0u32; uint32:a2 = 0u32; uint32:a3 = 0u32;
+    uint32:c0 = 0u32; uint32:c1 = 0u32; uint32:c2 = 0u32; uint32:c3 = 0u32;
+    int64:i = 0i64;
+    while (n - i >= step) decreases (n - i) {
+        int64:x = at + i;
+        int64:u = above + i;
+        uint32:b0 = rows[u] => uint32;
+        uint32:b1 = rows[u + 1i64] => uint32;
+        uint32:b2 = rows[u + 2i64] => uint32;
+        a0 = ((raw paeth(a0, b0, c0)) +% (rows[x] => uint32)) & 255u32;
+        a1 = ((raw paeth(a1, b1, c1)) +% (rows[x + 1i64] => uint32)) & 255u32;
+        a2 = ((raw paeth(a2, b2, c2)) +% (rows[x + 2i64] => uint32)) & 255u32;
+        rows[x] = a0 =>! uint8;
+        rows[x + 1i64] = a1 =>! uint8;
+        rows[x + 2i64] = a2 =>! uint8;
+        c0 = b0; c1 = b1; c2 = b2;
+        if (step == 4i64) {
+            uint32:b3 = rows[u + 3i64] => uint32;
+            a3 = ((raw paeth(a3, b3, c3)) +% (rows[x + 3i64] => uint32)) & 255u32;
+            rows[x + 3i64] = a3 =>! uint8;
+            c3 = b3;
+        }
+        i = i + step;
+    }
+    pass NIL;
+};
+
+// Restores the n bytes at `at` from the row at `above`, which is all 0 for the first. `step` is the bytes of a whole pixel,
+// at least 1. False for a filter that doesn't exist.
+pub func:unfilter_row = bool(uint8[]:rows, int64:at, int64:above, int64:n, int64:step, uint8:filter) never fails {
+    bool:words = (step == 4i64) || (step == 8i64);
+    pick (filter) {
+        (0u8) { },
+        (1u8) { if (words) { drop unfilter_words(rows, at, above, n, step, false); } else { drop unfilter_bytes(rows, at, above, n, step, 1i64); } },
+        (2u8) { drop unfilter_up(rows, at, above, n); },
+        (3u8) { if (words) { drop unfilter_words(rows, at, above, n, step, true); } else { drop unfilter_bytes(rows, at, above, n, step, 3i64); } },
+        (4u8) { if ((step == 3i64) || (step == 4i64)) { drop unfilter_paeth(rows, at, above, n, step); } else { drop unfilter_bytes(rows, at, above, n, step, 4i64); } },
+        (*)   { pass false; }
+    }
+    pass true;
+};
+
+// What a filtered byte costs: its distance from 0 when it is read as signed.
+func:cost = int64(uint8:v) pure never fails { pass (is (v < 128u8) : (v => int64) : (256i64 - (v => int64))); };
+
+// Filters the n bytes at `at` into `out`, which gets the filter's number and then the bytes. Gives their cost, or stops when
+// that reaches `most`.
+func:try_filter = int64(fixed uint8[]:rows, int64:at, int64:above, int64:n, int64:step, int64:filter, uint8[]:out, int64:most) never fails {
+    int64:sum = 0i64;
+    out[0i64] = filter =>! uint8;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:x = rows[at + i] => uint32;
+        uint32:a = is (i >= step) : (rows[at + i - step] => uint32) : 0u32;
+        uint32:p = 0u32;
+        if (filter == 1i64)      { p = a; }
+        else if (filter == 2i64) { p = rows[above + i] => uint32; }
+        else if (filter == 3i64) { p = (a +% (rows[above + i] => uint32)) >> 1u32; }
+        else if (filter == 4i64) { p = raw paeth(a, rows[above + i] => uint32, is (i >= step) : (rows[above + i - step] => uint32) : 0u32); }
+        uint8:v = (x -% p) =>! uint8;
+        out[i + 1i64] = v;
+        sum = sum + (raw cost(v));
+        i = i + 1i64;
+        if (((i & 63i64) == 0i64) && (sum >= most)) { break; }
+    }
+    pass sum;
+};
+
+// The filter with the least cost, the first of equals. `out` and `spare` have room for n + 1 bytes each. True when the result
+// is in `spare`.
+pub func:filter_row = bool(fixed uint8[]:rows, int64:at, int64:above, int64:n, int64:step, uint8[]:out, uint8[]:spare) never fails {
+    bool:in_spare = false;
+    int64:best = raw try_filter(rows, at, above, n, step, 0i64, out, 9223372036854775807i64);
+    int64:f = 1i64;
+    while (f < 5i64) decreases (5i64 - f) {
+        int64:c = 0i64;
+        if (in_spare) { c = raw try_filter(rows, at, above, n, step, f, out, best); } else { c = raw try_filter(rows, at, above, n, step, f, spare, best); }
+        if (c < best) { best = c; in_spare = !in_spare; }
+        f = f + 1i64;
+    }
+    pass in_spare;
+};

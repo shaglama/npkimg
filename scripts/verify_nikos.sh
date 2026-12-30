@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/verify_nikos.sh [--record] [--domains a,b] [--traps CODES] [program.npk | program.ll] [entry-point]
+# scripts/verify_nikos.sh [--record] [--domains a,b] [--traps CODES] [--model A=B] [program.npk | program.ll] [entry-point]
 # Defaults to the manifest entry and its nikos_proof_harness. Only paths
 # reachable from the selected entry are checked. An entry returns int32 and has
 # one `pass 0i32`, its last statement. Nitpick trap obligations are separate
@@ -24,6 +24,9 @@
 #
 # --traps 4119,4115 asks for more: that every one of Nitpick's own traps but those with
 # these codes is proven to be out of reach (4119 is a loop's `decreases` measure).
+#
+# --model A=B analyzes calls of the function A as calls of B, which has to have the same type. It is for functions of
+# another repository that has proofs of its own: B gives back anything that A may.
 #
 # A program that uses vectors is analyzed lane by lane, with every function put into
 # the harness, and in the `interval` domain only: the other is too slow for functions
@@ -51,8 +54,8 @@ if ! command -v "$pp" >/dev/null || ! command -v "$analyzer" >/dev/null; then
 fi
 record_file="${NIKOS_RECORD:-$scripts/../tests/nikos_unproven.json}"
 
-usage="usage: scripts/verify_nikos.sh [--record] [--domains a,b] [--traps CODES] [program.npk | program.ll] [entry-point]"
-baseline=0 record=() domains="" rewritten="" traps="" vectors=0
+usage="usage: scripts/verify_nikos.sh [--record] [--domains a,b] [--traps CODES] [--model A=B] [program.npk | program.ll] [entry-point]"
+baseline=0 record=() domains="" rewritten="" traps="" vectors=0 models=()
 while [[ "${1:-}" == --* ]]; do
   case "$1" in
     # verify_seed.sh additionally needs the original Phase-0 counts for the
@@ -61,6 +64,7 @@ while [[ "${1:-}" == --* ]]; do
     # For tests/npkc_prepared.py: writes the program that NIKOS would analyze, to be run.
     --rewrite) [[ -n "${2:-}" ]] || die "$usage"; rewritten="$2"; shift ;;
     --record) record=(--record) ;;
+    --model) [[ "${2:-}" == *=* ]] || die "$usage"; models+=("$2"); shift ;;
     --traps) [[ -n "${2:-}" ]] || die "$usage"; traps="$2"; shift ;;
     --domains) [[ -n "${2:-}" ]] || die "$usage"; domains="${2//,/ }"; shift ;;
     *) die "$usage" ;;
@@ -76,6 +80,13 @@ case "${1:-}" in
 esac
 [[ -f "$ir" ]] || die "$ir not found"
 name="$(basename "$ir" .ll)"
+for model in "${models[@]}"; do
+  type_of() { sed -nE "s/^define ([^@]*)@\"?$1\"?(\(.*\)).*/\1\2/p" "$ir" | sed -E 's/(internal|dso_local) //g'; }
+  [[ -n "$(type_of "${model%%=*}")" && "$(type_of "${model%%=*}")" == "$(type_of "${model#*=}")" ]] || die "--model $model: $name has no two functions of the same type with these names"
+  sed -E "/^define /!s/@\"?${model%%=*}\"?\(/@${model#*=}(/g" "$ir" > "$work/model.ll"
+  mv "$work/model.ll" "$work/$name.ll"
+  ir="$work/$name.ll"
+done
 entry="${2:-}"
 if [[ -z "$entry" ]]; then
   mapfile -t entries < <(sed -nE 's/^define .*@"?(([A-Za-z0-9_$.:]+\.)?nikos_proof_harness)"?\(.*/\1/p' "$ir")

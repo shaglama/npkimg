@@ -11,6 +11,10 @@ import time
 
 from suite import Program
 
+# Functions of npkcompress, which it proves itself, and what stands for them here.
+INFLATE = "compress_port.inflate_step=proofs.inflate_model"
+MODELS = {name: (INFLATE,) for name in ("png_icc", "png_palette", "png_grey", "png_rgb", "png_rgba", "png_wide", "png_grey_alpha")}
+
 source = Path(__file__).with_suffix(".npk")
 names = re.findall(r"pub func:(\w+)_harness", source.read_text())
 wanted = sys.argv[1:] or names
@@ -22,7 +26,7 @@ program.no_floats()
 
 def prove(name: str) -> None:
     begin = time.monotonic()
-    program.prove(f"{name}_harness", domains="interval")
+    program.prove(f"{name}_harness", domains="interval", models=MODELS.get(name, ()))
     print(f"  {name}: {time.monotonic() - begin:.0f} s", flush=True)
 
 

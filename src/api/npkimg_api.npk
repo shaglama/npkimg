@@ -8,6 +8,7 @@ use "../session/row_sink.npk".*;
 use "../color/premul_swizzle.npk".*;
 use "../codecs/bmp_ico_cur.npk".*;
 use "../codecs/netpbm_tga.npk".*;
+use "../codecs/png_apng.npk".*;
 use "../codecs/qoi.npk".*;
 
 func:codec_head = ImageHead(ImgFormat:f, fixed uint8[]:src) never fails {
@@ -16,6 +17,7 @@ func:codec_head = ImageHead(ImgFormat:f, fixed uint8[]:src) never fails {
         (ImgFormat.Tga)    { pass (raw tga_head(src)); },
         (ImgFormat.Qoi)    { pass (raw qoi_head(src)); },
         (ImgFormat.Bmp)    { pass (raw bmp_head(src)); },
+        (ImgFormat.Png)    { pass (raw png_head(src)); },
         (*)                { pass (raw bad_head(ImgStatus.ErrUnsupportedFormat, f)); }
     }
 };
@@ -26,7 +28,16 @@ func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, RowSink->:k, Budge
         (ImgFormat.Tga)    { pass (raw tga_decode(src, k, b)); },
         (ImgFormat.Qoi)    { pass (raw qoi_decode(src, k, b)); },
         (ImgFormat.Bmp)    { pass (raw bmp_decode(src, k, b)); },
+        (ImgFormat.Png)    { pass (raw png_decode(src, k, b)); },
         (*)                { pass ImgStatus.ErrUnsupportedFormat; }
+    }
+};
+
+// The colour profile, if the file has a good one.
+func:codec_icc = buffer(ImgFormat:f, fixed uint8[]:src, Budget->:b) never fails {
+    pick (f) {
+        (ImgFormat.Png) { pass (raw png_icc(src, b)); },
+        (*)             { pass buffer_new(0i64); }
     }
 };
 
@@ -59,8 +70,13 @@ pub func:decode_as = DecodeResult(ImgSession->:s, ImgFormat:f, fixed uint8[]:byt
     ImgStatus:done = raw codec_decode(f, bytes, @k, @b);
     if (done != ImgStatus.Ok) { pass (raw refused(done)); }
     warnings = warnings | k.warnings;
+    buffer:icc = buffer_new(0i64);
+    if ((flags & COLOR_HAS_ICC) != 0u8) {
+        icc = raw codec_icc(f, bytes, @b);
+        if (icc.len == 0i64) { flags = flags & ~COLOR_HAS_ICC; warnings = warnings | WARN_CHUNK_DROPPED; }
+    }
     ImageSurface:info = raw sink_surface(@k, cicp, flags, is (opt.apply_orientation) : 1u8 : (head.orientation =>! uint8));
-    ImageId:id = raw session_add(s, info, move(k.out), buffer_new(0i64));
+    ImageId:id = raw session_add(s, info, move(k.out), move(icc));
     if (id.i == NO_IMAGE.i) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
     pass DecodeResult{ status: ImgStatus.Ok, image: id, warnings: warnings };
 };
@@ -114,6 +130,15 @@ pub func:encode_qoi = EncodeResult(ImgSession->:s, ImageId:id, uint8[]:dst) neve
     ImageSurface:info = raw image_surface(s, id);
     if (info.id.i == NO_IMAGE.i) { pass (raw unwritten(ImgStatus.ErrInvalidArgument)); }
     pass (raw qoi_encode(info, raw image_pixels(s, id), raw has_alpha(info.format), dst));
+};
+
+pub func:encode_png_bound = int64(int32:w, int32:h, PixelFormat:f) pure never fails { pass (raw png_bound(w => int64, h => int64, f)); };
+
+// `level` is that of deflate: 1 is fast, 6 is good, 9 is slow.
+pub func:encode_png = EncodeResult(ImgSession->:s, ImageId:id, int32:level, uint8[]:dst) never fails {
+    ImageSurface:info = raw image_surface(s, id);
+    if (info.id.i == NO_IMAGE.i) { pass (raw unwritten(ImgStatus.ErrInvalidArgument)); }
+    pass (raw png_encode(info, raw image_pixels(s, id), level, dst));
 };
 
 pub func:encode_netpbm_bound = int64(int32:w, int32:h, PixelFormat:f) pure never fails { pass (raw netpbm_bound(w => int64, h => int64, f)); };

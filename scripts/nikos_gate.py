@@ -640,6 +640,9 @@ def state_constants(function: str, types: dict[str, str]) -> str:
 
 def refresh(source: Path, target: Path) -> None:
     text = re.sub(r"= call i64 @nikos\.signed\(i64 (\S+)\)", r"= add nsw i64 \1, 0", source.read_text())
+    # `freeze` gives back its operand. LLVM adds it where that might be poison, which npkc's IR never is, and NIKOS doesn't know it.
+    text = re.sub(r"= freeze (i\d+) (\S+?)(?=,|$)", r"= add \1 \2, 0", text, flags=re.M)
+    text = re.sub(r"= freeze ptr (\S+?)(?=,|$)", r"= getelementptr i8, ptr \1, i64 0", text, flags=re.M)
     types = {m[1]: m[2] for m in re.finditer(r"^(%\S+|%\"[^\"]+\") = type (.*)$", text, re.M)}
     target.write_text(re.sub(r"^define .*?^}$", lambda m: state_constants(store_back(m[0]), types), text, flags=re.M | re.S))
 

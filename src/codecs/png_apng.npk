@@ -1,0 +1,727 @@
+mod:png_apng;
+
+// PNG as the third edition of the specification has it (W3C, 24 June 2025), with its animations.
+use "../session/row_sink.npk".*;
+use "../session/byte_cursor.npk".*;
+use "../contracts/compress_port.npk".*;
+use "../color/premul_swizzle.npk".*;
+use "./png_filters.npk".*;
+use "./exif.npk".*;
+
+// Chunk types as big-endian numbers. One is critical when its first letter is a capital.
+fixed int64:IHDR = 1229472850i64;
+fixed int64:PLTE = 1347179589i64;
+fixed int64:IDAT = 1229209940i64;
+fixed int64:IEND = 1229278788i64;
+fixed int64:TRNS = 1951551059i64;
+fixed int64:CICP = 1665745744i64;
+fixed int64:ICCP = 1766015824i64;
+fixed int64:SRGB = 1934772034i64;
+fixed int64:GAMA = 1732332865i64;
+fixed int64:CHRM = 1665684045i64;
+fixed int64:EXIF = 1700284774i64;
+fixed int64:ACTL = 1633899596i64;
+fixed int64:FCTL = 1717785676i64;
+fixed int64:FDAT = 1717846356i64;
+fixed int64:FIRST_LOWER = 1610612736i64;        // a first letter from ` on: the chunk is ancillary
+
+fixed uint64:SIGNATURE = 727905341920923785u64;  // the bytes 89 50 4E 47 0D 0A 1A 0A
+fixed int64:FIRST_CHUNK = 8i64;
+fixed int64:MAX_LENGTH = 2147483647i64;
+fixed int64:MAX_ICC = 4194304i64;
+fixed int64:GREY = 0i64;
+fixed int64:RGB = 2i64;
+fixed int64:INDEXED = 3i64;
+fixed int64:GREY_ALPHA = 4i64;
+fixed int64:RGB_ALPHA = 6i64;
+
+// What the chunks say. Places are offsets into the file.
+#[derive(Copy)]
+pub struct:PngInfo = {
+    ImgStatus:status;
+    int64:w; int64:h;
+    int64:depth;                    // bits of a sample
+    int64:kind;                     // the colour type
+    int64:bits;                     // of a pixel
+    bool:interlaced;
+    int64:palette; int64:colors;
+    int64:trns; int64:trns_len;
+    CicpTag:cicp;
+    uint8:color_flags;
+    int64:icc; int64:icc_len;       // the data of iCCP
+    int64:orientation;
+    int64:data;                     // the first IDAT chunk, or 0
+    int64:frames;                   // of acTL, or 0 for an image that stands still
+    int64:plays;
+    bool:still_is_first;            // an fcTL comes before IDAT, so the still image is the first frame
+    uint32:warnings;
+};
+
+pub func:png_error = PngInfo(ImgStatus:s) pure never fails {
+    pass PngInfo{ status: s, w: 0i64, h: 0i64, depth: 0i64, kind: 0i64, bits: 0i64, interlaced: false, palette: 0i64, colors: 0i64, trns: 0i64,
+                  trns_len: 0i64, cicp: CICP_SRGB, color_flags: 0u8, icc: 0i64, icc_len: 0i64, orientation: 1i64, data: 0i64, frames: 0i64,
+                  plays: 0i64, still_is_first: false, warnings: 0u32 };
+};
+
+// A chunk: where its data begins and how long it is. `whole` is false when the file ends before its checksum.
+#[derive(Copy)]
+struct:Chunk = { int64:kind; int64:at; int64:len; bool:whole; };
+
+func:chunk_at = Chunk(fixed uint8[]:src, int64:pos) never fails {
+    Cursor:c = raw cursor_at(pos);
+    int64:len = raw be32(@c, src);
+    int64:kind = raw be32(@c, src);
+    if (c.short) { pass Chunk{ kind: 0i64, at: src.len, len: 0i64, whole: false }; }
+    pass Chunk{ kind: kind, at: c.pos, len: len, whole: (len <= MAX_LENGTH) && (len <= src.len - c.pos - 4i64) };
+};
+
+func:chunk_sum_ok = bool(fixed uint8[]:src, Chunk:k) never fails {
+    if (!k.whole) { pass false; }
+    Cursor:c = raw cursor_at(k.at + k.len);
+    int64:want = raw be32(@c, src);
+    pass (((raw crc32_update(CRC32_INIT, src[(k.at - 4i64)...(k.at + k.len)])) => int64) == want);
+};
+
+func:read_header = PngInfo(fixed uint8[]:src, Chunk:k) never fails {
+    Cursor:c = raw cursor_at(k.at);
+    PngInfo:p = raw png_error(ImgStatus.Ok);
+    p.w = raw be32(@c, src);
+    p.h = raw be32(@c, src);
+    p.depth = raw u8(@c, src);
+    p.kind = raw u8(@c, src);
+    int64:packing = raw u8(@c, src);
+    int64:filters = raw u8(@c, src);
+    int64:lacing = raw u8(@c, src);
+    if (c.short || (!k.whole)) { pass (raw png_error(ImgStatus.ErrTruncatedHeader)); }
+    if (k.len != 13i64) { pass (raw png_error(ImgStatus.ErrInvalidHeader)); }
+    if (!(raw chunk_sum_ok(src, k))) { pass (raw png_error(ImgStatus.ErrPngChecksum)); }
+    if ((p.w < 1i64) || (p.h < 1i64) || (p.w > MAX_SIDE) || (p.h > MAX_SIDE)) { pass (raw png_error(ImgStatus.ErrInvalidDimensions)); }
+    bool:small = (p.depth == 1i64) || (p.depth == 2i64) || (p.depth == 4i64);
+    bool:byte = p.depth == 8i64;
+    bool:wide = p.depth == 16i64;
+    int64:samples = 0i64;
+    pick (p.kind) {
+        (0i64) { if (small || byte || wide) { samples = 1i64; } },
+        (2i64) { if (byte || wide)          { samples = 3i64; } },
+        (3i64) { if (small || byte)         { samples = 1i64; } },
+        (4i64) { if (byte || wide)          { samples = 2i64; } },
+        (6i64) { if (byte || wide)          { samples = 4i64; } },
+        (*)    { }
+    }
+    if (samples == 0i64) { pass (raw png_error(ImgStatus.ErrInvalidPngColorBitDepth)); }
+    if ((packing != 0i64) || (filters != 0i64) || (lacing > 1i64)) { pass (raw png_error(ImgStatus.ErrInvalidHeader)); }
+    p.bits = samples * p.depth;
+    p.interlaced = lacing == 1i64;
+    pass p;
+};
+
+// How well a chunk says what the colours are. The best one in the file counts.
+fixed int64:SAYS_GAMA = 1i64;
+fixed int64:SAYS_SRGB = 2i64;
+fixed int64:SAYS_ICCP = 3i64;
+fixed int64:SAYS_CICP = 4i64;
+
+// One ancillary chunk that is whole and has the right checksum. False when it can't be used.
+func:take_ancillary = bool(fixed uint8[]:src, Chunk:k, PngInfo->:p, int64->:says) never fails {
+    Cursor:c = raw cursor_at(k.at);
+    bool:early = (p.data == 0i64);                          // before IDAT
+    pick (k.kind) {
+        (1951551059i64) {                                   // tRNS
+            if ((!early) || (p.trns_len > 0i64)) { pass false; }
+            if (p.kind == INDEXED) { if ((k.len < 1i64) || (k.len > p.colors)) { pass false; } }
+            else if (p.kind == GREY) { if (k.len != 2i64) { pass false; } }
+            else if (p.kind == RGB)  { if (k.len != 6i64) { pass false; } }
+            else { pass false; }
+            p.trns = k.at;
+            p.trns_len = k.len;
+        },
+        (1665745744i64) {                                   // cICP. Only the matrix of RGB makes sense in PNG
+            if ((!early) || (k.len != 4i64) || ((<-says) >= SAYS_CICP)) { pass false; }
+            if (src[k.at + 2i64] != 0u8) { pass false; }
+            p.cicp = CicpTag{ color_primaries: src[k.at], transfer_characteristics: src[k.at + 1i64], matrix_coefficients: 0u8,
+                              video_full_range_flag: src[k.at + 3i64] };
+            <-says = SAYS_CICP;
+        },
+        (1766015824i64) {                                   // iCCP
+            if ((!early) || (p.icc_len > 0i64) || (k.len < 4i64)) { pass false; }
+            p.icc = k.at;
+            p.icc_len = k.len;
+            if ((<-says) < SAYS_ICCP) { <-says = SAYS_ICCP; }
+        },
+        (1934772034i64) {                                   // sRGB
+            if ((!early) || (k.len != 1i64)) { pass false; }
+            if ((<-says) < SAYS_SRGB) { <-says = SAYS_SRGB; }
+        },
+        (1732332865i64) {                                   // gAMA. 1 / 2.2 stands for sRGB in countless files
+            if ((!early) || (k.len != 4i64)) { pass false; }
+            int64:gamma = raw be32(@c, src);
+            if (((<-says) < SAYS_GAMA) && ((gamma < 45000i64) || (gamma > 46000i64))) { <-says = SAYS_GAMA; }
+        },
+        (1665684045i64) {                                   // cHRM, times 100000. Within 0.001 of BT.709 it says nothing new
+            if ((!early) || (k.len != 32i64)) { pass false; }
+            int64[8]:known = [31270i64, 32900i64, 64000i64, 33000i64, 30000i64, 60000i64, 15000i64, 6000i64];
+            int64:i = 0i64;
+            while (i < 8i64) decreases (8i64 - i) {
+                int64:off = (raw be32(@c, src)) - known[i];
+                if (((off > 100i64) || (off < -100i64)) && ((<-says) < SAYS_GAMA)) { <-says = SAYS_GAMA; }
+                i = i + 1i64;
+            }
+        },
+        (1700284774i64) { p.orientation = raw exif_orientation(src[k.at...(k.at + k.len)]); },     // eXIf
+        (1633899596i64) {                                   // acTL
+            if ((!early) || (k.len != 8i64) || (p.frames > 0i64)) { pass false; }
+            p.frames = raw be32(@c, src);
+            p.plays = raw be32(@c, src);
+            if (p.frames == 0i64) { pass false; }
+        },
+        (1717785676i64) { if (early) { p.still_is_first = true; } },    // fcTL
+        (*) { }
+    }
+    pass true;
+};
+
+// Reads all chunks but the image data. A file that ends early is no error here: what there is of it may do for a probe.
+pub func:png_parse = PngInfo(fixed uint8[]:src) never fails {
+    if (src.len < 8i64) { pass (raw png_error(ImgStatus.ErrTruncatedHeader)); }
+    if ((raw load_le64(src, 0i64)) != SIGNATURE) { pass (raw png_error(ImgStatus.ErrUnknownFormat)); }
+    Chunk:k = raw chunk_at(src, FIRST_CHUNK);
+    if (k.kind != IHDR) { pass (raw png_error(is (k.kind == 0i64) : ImgStatus.ErrTruncatedHeader : ImgStatus.ErrPngChunkOrder)); }
+    PngInfo:p = raw read_header(src, k);
+    if (p.status != ImgStatus.Ok) { pass p; }
+    int64:says = 0i64;
+    bool:data_over = false;
+    int64:pos = k.at + k.len + 4i64;
+    while (pos < src.len) decreases (src.len - pos) {
+        k = raw chunk_at(src, pos);
+        if (k.kind == IDAT) {
+            if (data_over) { pass (raw png_error(ImgStatus.ErrPngChunkOrder)); }
+            if (p.data == 0i64) { p.data = pos; }
+            if (!k.whole) { break; }
+        } else {
+            if (!k.whole) { break; }
+            if (p.data != 0i64) { data_over = true; }
+            if (k.kind == IEND) { break; }
+            if (k.kind == PLTE) {
+                if ((p.data != 0i64) || (p.colors > 0i64)) { pass (raw png_error(ImgStatus.ErrPngChunkOrder)); }
+                if (!(raw chunk_sum_ok(src, k))) { pass (raw png_error(ImgStatus.ErrPngChecksum)); }
+                p.colors = k.len / 3i64;
+                p.palette = k.at;
+                if ((k.len == 0i64) || (k.len % 3i64 != 0i64) || (p.colors > 256i64)) { pass (raw png_error(ImgStatus.ErrInvalidPalette)); }
+                if ((p.kind == INDEXED) && (p.colors > (1i64 << p.depth))) { pass (raw png_error(ImgStatus.ErrInvalidPalette)); }
+            } else if (k.kind == IHDR) {
+                pass (raw png_error(ImgStatus.ErrPngChunkOrder));
+            } else if (k.kind < FIRST_LOWER) {
+                pass (raw png_error(ImgStatus.ErrUnsupportedFormat));       // a critical chunk that nobody knows
+            } else if (k.kind != FDAT) {
+                bool:good = (raw chunk_sum_ok(src, k)) && (raw take_ancillary(src, k, @p, @says));
+                if (!good) { p.warnings = p.warnings | WARN_CHUNK_DROPPED; }
+            }
+        }
+        pos = k.at + k.len + 4i64;
+    }
+    if (says != SAYS_CICP) { p.cicp = CICP_SRGB; }
+    if ((says == SAYS_ICCP) || (says == SAYS_GAMA)) { p.color_flags = COLOR_NOT_CONVERTED; }
+    if (p.icc_len > 0i64) { p.color_flags = p.color_flags | COLOR_HAS_ICC; }
+    if ((p.kind == INDEXED) && (p.colors == 0i64) && (p.data != 0i64)) { p.status = ImgStatus.ErrInvalidPalette; }
+    pass p;
+};
+
+pub func:png_head = ImageHead(fixed uint8[]:src) never fails {
+    PngInfo:p = raw png_parse(src);
+    if (p.status != ImgStatus.Ok) { pass (raw bad_head(p.status, ImgFormat.Png)); }
+    bool:has_alpha = (p.kind >= GREY_ALPHA) || (p.trns_len > 0i64);
+    int64:colors = is ((p.kind == GREY) || (p.kind == GREY_ALPHA)) : 1i64 : 3i64;
+    ImageHead:h = raw head_of(ImgStatus.Ok, ImgFormat.Png, p.w, p.h, is (p.kind == INDEXED) : 8i64 : p.depth, colors + (is (has_alpha) : 1i64 : 0i64), has_alpha);
+    h.info.is_animated = p.frames > 0i64;
+    h.orientation = p.orientation;
+    h.cicp = p.cicp;
+    h.color_flags = p.color_flags;
+    h.warnings = p.warnings;
+    pass h;
+};
+
+// The profile of iCCP: a name of up to 79 bytes and a zero, a zero for the method, then a zlib stream. Empty when it is
+// damaged, or longer than 4 MiB unpacked.
+pub func:png_icc = buffer(fixed uint8[]:src, Budget->:b) never fails {
+    PngInfo:p = raw png_parse(src);
+    int64:at = p.icc;
+    int64:stop = p.icc + p.icc_len;
+    int64:name = 0i64;
+    while ((at < stop) && (name < 80i64)) decreases (80i64 - name) { if (src[at] == 0u8) { break; } at = at + 1i64; name = name + 1i64; }
+    at = at + 2i64;
+    if ((p.icc_len == 0i64) || (name == 0i64) || (name > 79i64) || (at >= stop)) { pass buffer_new(0i64); }
+    if (src[at - 1i64] != 0u8) { pass buffer_new(0i64); }
+    // A profile begins with its own size.
+    if (!(raw charge(b, INFLATER_BYTES))) { pass buffer_new(0i64); }
+    buffer:first = buffer_new(4i64);
+    Inflater:probe = raw inflate_open(MAX_ICC);
+    ZStep:z = raw inflate_step(@probe, src[at...stop], first[0i64...4i64], true);
+    Cursor:c = raw cursor_at(0i64);
+    int64:size = raw be32(@c, first[0i64...4i64]);
+    if ((z.bytes_written < 4i64) || (size < 128i64) || (size > MAX_ICC) || (!(raw charge(b, size)))) { drop refund(b, INFLATER_BYTES); pass buffer_new(0i64); }
+    buffer:out = buffer_new(size);
+    Inflater:f = raw inflate_open(size);
+    z = raw inflate_step(@f, src[at...stop], out[0i64...size], true);
+    drop refund(b, INFLATER_BYTES);
+    if (z.bytes_written != size) { drop refund(b, size); pass buffer_new(0i64); }
+    pass out;
+};
+
+// --- Image data ------------------------------------------------------------
+
+// Goes through the IDAT chunks, or through the fdAT chunks of one frame, whose data begins with a sequence number.
+#[derive(Copy)]
+pub struct:Feed = {
+    int64:kind;
+    int64:at;                   // of the next byte
+    int64:left;                 // in this chunk
+    int64:next;                 // the chunk after it
+    bool:cut;                   // the file ends within this chunk
+    bool:over;                  // there is no further chunk of this kind
+    int64:sequence;             // the number that the next fdAT has to have
+};
+
+pub func:feed_from = Feed(int64:kind, int64:pos, int64:sequence) pure never fails {
+    pass Feed{ kind: kind, at: 0i64, left: 0i64, next: pos, cut: false, over: false, sequence: sequence };
+};
+
+// Moves to the next chunk when this one is used up.
+func:feed_more = ImgStatus(Feed->:f, fixed uint8[]:src) never fails {
+    if ((f.left > 0i64) || f.over) { pass ImgStatus.Ok; }
+    if (f.cut) { f.over = true; pass ImgStatus.Ok; }
+    Chunk:k = raw chunk_at(src, f.next);
+    if (k.kind != f.kind) { f.over = true; pass ImgStatus.Ok; }
+    f.at = k.at;
+    f.left = k.len;
+    if (k.whole) {
+        if (!(raw chunk_sum_ok(src, k))) { pass ImgStatus.ErrPngChecksum; }
+        f.next = k.at + k.len + 4i64;
+    } else {
+        f.cut = true;
+        if (k.len > src.len - k.at) { f.left = src.len - k.at; }
+    }
+    if (k.kind == FDAT) {
+        Cursor:c = raw cursor_at(k.at);
+        int64:n = raw be32(@c, src);
+        if (c.short || (k.len < 4i64)) { pass ImgStatus.ErrTruncatedData; }
+        if (n != f.sequence) { pass ImgStatus.ErrPngChunkOrder; }
+        f.sequence = n + 1i64;
+        f.at = f.at + 4i64;
+        f.left = f.left - 4i64;
+    }
+    pass ImgStatus.Ok;
+};
+
+// Fills all of `dst` with inflated bytes.
+func:inflate_into = ImgStatus(Feed->:f, Inflater->:z, fixed uint8[]:src, uint8[]:dst) never fails {
+    int64:to = 0i64;
+    int64:fuel = src.len + dst.len + 2i64;
+    while (to < dst.len) decreases fuel {
+        fuel = fuel - 1i64;
+        ImgStatus:s = raw feed_more(f, src);
+        if (s != ImgStatus.Ok) { pass s; }
+        if (f.over || (fuel < 1i64)) { pass ImgStatus.ErrTruncatedData; }
+        ZStep:r = raw inflate_step(z, src[f.at...(f.at + f.left)], dst[to...dst.len], false);
+        f.at = f.at + r.bytes_read;
+        f.left = f.left - r.bytes_read;
+        to = to + r.bytes_written;
+        if (r.status != ImgStatus.Ok) { pass r.status; }
+        if (r.done && (to < dst.len)) { pass ImgStatus.ErrCompressedSizeMismatch; }
+        if ((r.bytes_read == 0i64) && (r.bytes_written == 0i64) && (f.left > 0i64)) { pass ImgStatus.ErrCorruptData; }
+    }
+    pass ImgStatus.Ok;
+};
+
+// After the last pixel the stream has to end, with the right checksum. A file that ends right there is accepted: nothing of
+// the image is missing.
+func:inflate_ends = ImgStatus(Feed->:f, Inflater->:z, fixed uint8[]:src, uint32->:warnings) never fails {
+    int64:fuel = src.len + 2i64;
+    buffer:none = buffer_new(1i64);
+    bool:done = false;
+    while (!done) decreases fuel {
+        fuel = fuel - 1i64;
+        ImgStatus:s = raw feed_more(f, src);
+        if (s != ImgStatus.Ok) { pass s; }
+        ZStep:r = raw inflate_step(z, src[f.at...(f.at + f.left)], none[0i64...0i64], f.over);
+        if (((r.status == ImgStatus.ErrTruncatedData) && f.over) || (fuel < 1i64)) { <-warnings = <-warnings | WARN_MISSING_DATA; pass ImgStatus.Ok; }
+        f.at = f.at + r.bytes_read;
+        f.left = f.left - r.bytes_read;
+        done = r.done;
+        if (r.status != ImgStatus.Ok) { pass r.status; }
+        if ((!done) && (r.bytes_read == 0i64) && (f.left > 0i64)) { pass ImgStatus.ErrCompressedSizeMismatch; }     // it has more to give
+    }
+    discard(raw feed_more(f, src));
+    if (f.left > 0i64) { <-warnings = <-warnings | WARN_TRAILING_DATA; }
+    pass ImgStatus.Ok;
+};
+
+// --- Rows ------------------------------------------------------------------
+
+// The colours that an index stands for, as RGBA words: those of the palette, or the greys of up to 8 bits. An index
+// without a colour is opaque black.
+func:color_table = buffer(fixed uint8[]:src, PngInfo:p) never fails {
+    buffer:t = buffer_new(1024i64);
+    int64:top = is (p.depth < 8i64) : ((1i64 << p.depth) - 1i64) : 255i64;
+    int64:clear = -1i64;
+    if ((p.kind == GREY) && (p.trns_len == 2i64)) { clear = (src[p.trns] => int64) * 256i64 + (src[p.trns + 1i64] => int64); }
+    int64:i = 0i64;
+    while (i <= top) decreases (top - i) {
+        uint32:v = 4278190080u32;
+        if (p.kind == INDEXED) {
+            if (i < p.colors) {
+                int64:at = p.palette + i * 3i64;
+                uint32:a = is (i < p.trns_len) : (src[p.trns + i] => uint32) : 255u32;
+                v = (src[at] => uint32) | ((src[at + 1i64] => uint32) << 8u32) | ((src[at + 2i64] => uint32) << 16u32) | (a << 24u32);
+            }
+        } else {
+            uint32:g = (i * 255i64 / top) =>! uint32;
+            v = g *% 65793u32 | (is (i == clear) : 0u32 : 4278190080u32);
+        }
+        drop store_le32(t[0i64...1024i64], i * 4i64, v);
+        i = i + 1i64;
+    }
+    pass t;
+};
+
+func:be = uint32(fixed uint8[]:b, int64:at) never fails { pass (((b[at] => uint32) << 8u32) | (b[at + 1i64] => uint32)); };
+
+// n pixels as the file has them, beginning at `at`, to straight RGBA: of 16 bits when the file has 16, else of 8.
+func:expand = NIL(fixed uint8[]:rows, int64:at, int64:n, fixed uint8[]:src, PngInfo:p, fixed uint8[]:table, uint8[]:out, uint32->:warnings) never fails {
+    int64:x = 0i64;
+    if (p.depth == 16i64) {
+        // The transparent colour is compared with all 16 bits of the samples.
+        bool:has_key = (p.trns_len > 0i64) && (p.kind <= RGB);
+        uint32:kr = is (has_key) : (raw be(src, p.trns)) : 0u32;
+        uint32:kg = is (has_key && (p.kind == RGB)) : (raw be(src, p.trns + 2i64)) : kr;
+        uint32:kb = is (has_key && (p.kind == RGB)) : (raw be(src, p.trns + 4i64)) : kr;
+        bool:grey = (p.kind == GREY) || (p.kind == GREY_ALPHA);
+        int64:step = p.bits >> 3i64;
+        while (x < n) decreases (n - x) {
+            int64:from = at + x * step;
+            uint32:r = raw be(rows, from);
+            uint32:g = is (grey) : r : (raw be(rows, from + 2i64));
+            uint32:b = is (grey) : r : (raw be(rows, from + 4i64));
+            uint32:a = 65535u32;
+            if (p.kind == GREY_ALPHA)     { a = raw be(rows, from + 2i64); }
+            else if (p.kind == RGB_ALPHA) { a = raw be(rows, from + 6i64); }
+            else if (has_key && (r == kr) && (g == kg) && (b == kb)) { a = 0u32; }
+            drop store_u16(out, x * 8i64, r);
+            drop store_u16(out, x * 8i64 + 2i64, g);
+            drop store_u16(out, x * 8i64 + 4i64, b);
+            drop store_u16(out, x * 8i64 + 6i64, a);
+            x = x + 1i64;
+        }
+        pass NIL;
+    }
+    if (p.kind == RGB_ALPHA) { drop copy_bytes(out, 0i64, rows, at, n * 4i64); pass NIL; }
+    if (p.kind == GREY_ALPHA) {
+        while (x < n) decreases (n - x) {
+            uint32:g = rows[at + x * 2i64] => uint32;
+            drop store_le32(out, x * 4i64, (g *% 65793u32) | ((rows[at + x * 2i64 + 1i64] => uint32) << 24u32));
+            x = x + 1i64;
+        }
+        pass NIL;
+    }
+    if (p.kind == RGB) {
+        uint32:key = 4294967295u32;                 // no colour of three bytes
+        if (p.trns_len == 6i64) {
+            uint32:kr = raw be(src, p.trns);
+            uint32:kg = raw be(src, p.trns + 2i64);
+            uint32:kb = raw be(src, p.trns + 4i64);
+            if ((kr < 256u32) && (kg < 256u32) && (kb < 256u32)) { key = kr | (kg << 8u32) | (kb << 16u32); }
+        }
+        while (x < n) decreases (n - x) {
+            int64:from = at + x * 3i64;
+            uint32:v = 0u32;
+            if (from + 4i64 <= rows.len) { v = (raw load_le32(rows, from)) & 16777215u32; }
+            else { v = (rows[from] => uint32) | ((rows[from + 1i64] => uint32) << 8u32) | ((rows[from + 2i64] => uint32) << 16u32); }
+            drop store_le32(out, x * 4i64, is (v == key) : v : (v | 4278190080u32));
+            x = x + 1i64;
+        }
+        pass NIL;
+    }
+    // Indices, and grey of up to 8 bits
+    int64:most = is (p.kind == INDEXED) : p.colors : 256i64;
+    if (p.depth == 8i64) {
+        while (x < n) decreases (n - x) {
+            int64:i = rows[at + x] => int64;
+            if (i >= most) { <-warnings = <-warnings | WARN_BAD_INDEX; }
+            drop store_le32(out, x * 4i64, raw load_le32(table, i * 4i64));
+            x = x + 1i64;
+        }
+        pass NIL;
+    }
+    int64:mask = (1i64 << p.depth) - 1i64;
+    while (x < n) decreases (n - x) {
+        int64:bit = x * p.depth;
+        int64:i = ((rows[at + (bit >> 3i64)] => int64) >> (8i64 - p.depth - (bit & 7i64))) & mask;
+        if (i >= most) { <-warnings = <-warnings | WARN_BAD_INDEX; }
+        drop store_le32(out, x * 4i64, raw load_le32(table, i * 4i64));
+        x = x + 1i64;
+    }
+    pass NIL;
+};
+
+func:hand_on = NIL(RowSink->:k, int64:y, uint8[]:row, bool:wide) never fails {
+    if (wide) { drop sink_row16(k, y, row); } else { drop sink_row8(k, y, row); }
+    pass NIL;
+};
+
+fixed int64:STRIP = 262144i64;          // inflated at a time, when the image is larger than SMALL
+fixed int64:SMALL = 1048576i64;
+
+// An image that is not interlaced. Its rows are inflated in strips, for an inflater is slow when it is asked for a small row at
+// a time. Before each strip lies the last row of the one before.
+func:decode_plain = ImgStatus(fixed uint8[]:src, PngInfo:p, Feed->:f, Inflater->:z, fixed uint8[]:table, RowSink->:k, Budget->:b) never fails {
+    int64:line = 1i64 + (raw row_size(k.w, p.bits));                    // with the filter byte
+    int64:step = is (p.bits < 8i64) : 1i64 : (p.bits >> 3i64);
+    int64:per_strip = is (line * k.h <= SMALL) : k.h : (is (line >= STRIP) : 1i64 : (STRIP / line));
+    int64:room = line * (per_strip + 1i64);
+    if (!((raw charge(b, room)) && (raw charge(b, k.w * 8i64)))) { pass ImgStatus.ErrQuotaExceeded; }
+    buffer:rows = buffer_new(room);
+    buffer:row = buffer_new(k.w * 8i64);
+    int64:out_len = k.w * (is (p.depth == 16i64) : 8i64 : 4i64);
+    uint32:warnings = 0u32;
+    int64:y = 0i64;
+    while (y < k.h) decreases (k.h - y) {
+        int64:count = is (k.h - y < per_strip) : (k.h - y) : per_strip;
+        if (!(raw spend(b, count * k.w))) { pass ImgStatus.ErrTickBudgetExceeded; }
+        ImgStatus:s = raw inflate_into(f, z, src, rows[line...(line * (count + 1i64))]);
+        if (s != ImgStatus.Ok) { pass s; }
+        int64:i = 1i64;
+        while (i <= count) decreases (count - i) {
+            int64:at = i * line + 1i64;
+            if (!(raw unfilter_row(rows[0i64...room], at, at - line, line - 1i64, step, rows[at - 1i64]))) { pass ImgStatus.ErrInvalidPngFilter; }
+            drop expand(rows[0i64...room], at, k.w, src, p, table, row[0i64...out_len], @warnings);
+            drop hand_on(k, y + i - 1i64, row[0i64...out_len], p.depth == 16i64);
+            i = i + 1i64;
+        }
+        drop copy_bytes(rows[0i64...room], 0i64, rows[0i64...room], count * line, line);
+        y = y + count;
+    }
+    k.warnings = k.warnings | warnings;
+    drop refund(b, room + k.w * 8i64);
+    pass ImgStatus.Ok;
+};
+
+// All seven passes are inflated and unfiltered at the depth of the file. Then each row is put together from the passes that have
+// a part of it, so there is no copy of the image in between.
+func:decode_laced = ImgStatus(fixed uint8[]:src, PngInfo:p, Feed->:f, Inflater->:z, fixed uint8[]:table, RowSink->:k, Budget->:b) never fails {
+    int64:size = raw filtered_size(k.w, k.h, p.bits, true);
+    int64:step = is (p.bits < 8i64) : 1i64 : (p.bits >> 3i64);
+    int64:longest = 1i64 + (raw row_size(k.w, p.bits));
+    int64:most = longest + (raw laced_most(k.w, k.h, p.bits));
+    int64:room = longest + size;                                        // a row of zeros in front, for the first of each pass
+    if (room > most) { pass ImgStatus.ErrInvalidArgument; }
+    if (!((raw charge(b, most)) && (raw charge(b, k.w * 16i64)))) { pass ImgStatus.ErrQuotaExceeded; }
+    if (!(raw spend(b, k.w * k.h))) { pass ImgStatus.ErrTickBudgetExceeded; }
+    buffer:rows = buffer_new(most);
+    buffer:part = buffer_new(k.w * 8i64);
+    buffer:row = buffer_new(k.w * 8i64);
+    ImgStatus:s = raw inflate_into(f, z, src, rows[longest...room]);
+    if (s != ImgStatus.Ok) { pass s; }
+    int64[7]:start = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    int64:at = longest;
+    int64:n = 0i64;
+    while (n < 7i64) decreases (7i64 - n) {
+        AdamPass:a = raw adam_pass(n, k.w, k.h);
+        int64:line = 1i64 + (raw row_size(a.w, p.bits));
+        start[n] = at;
+        int64:above = 0i64;
+        int64:i = 0i64;
+        while ((i < a.h) && (a.w > 0i64)) decreases (a.h - i) {
+            if (!(raw unfilter_row(rows[0i64...room], at + 1i64, above, line - 1i64, step, rows[at]))) { pass ImgStatus.ErrInvalidPngFilter; }
+            above = at + 1i64;
+            at = at + line;
+            i = i + 1i64;
+        }
+        n = n + 1i64;
+    }
+    bool:wide = p.depth == 16i64;
+    int64:cell = is (wide) : 8i64 : 4i64;
+    uint32:warnings = 0u32;
+    int64:y = 0i64;
+    while (y < k.h) decreases (k.h - y) {
+        n = 0i64;
+        while (n < 7i64) decreases (7i64 - n) {
+            AdamPass:a = raw adam_pass(n, k.w, k.h);
+            if (((y & ((1i64 << a.log_dy) - 1i64)) == a.y0) && (a.w > 0i64)) {
+                int64:line = 1i64 + (raw row_size(a.w, p.bits));
+                int64:from = start[n] + (y >> a.log_dy) * line + 1i64;
+                drop expand(rows[0i64...room], from, a.w, src, p, table, part[0i64...(a.w * cell)], @warnings);
+                int64:x = 0i64;
+                while (x < a.w) decreases (a.w - x) {
+                    int64:to = (a.x0 + (x << a.log_dx)) * cell;
+                    drop store_le32(row[0i64...(k.w * cell)], to, raw load_le32(part[0i64...(a.w * cell)], x * cell));
+                    if (wide) { drop store_le32(row[0i64...(k.w * cell)], to + 4i64, raw load_le32(part[0i64...(a.w * cell)], x * cell + 4i64)); }
+                    x = x + 1i64;
+                }
+            }
+            n = n + 1i64;
+        }
+        drop hand_on(k, y, row[0i64...(k.w * cell)], wide);
+        y = y + 1i64;
+    }
+    k.warnings = k.warnings | warnings;
+    drop refund(b, most + k.w * 16i64);
+    pass ImgStatus.Ok;
+};
+
+// The image of the chunks that `f` goes through, of the size that the sink has.
+pub func:decode_image = ImgStatus(fixed uint8[]:src, PngInfo:p, Feed->:f, RowSink->:k, Budget->:b) never fails {
+    if (!(raw charge(b, INFLATER_BYTES))) { pass ImgStatus.ErrQuotaExceeded; }
+    Inflater:z = raw inflate_open(raw filtered_size(k.w, k.h, p.bits, p.interlaced));
+    buffer:table = raw color_table(src, p);
+    ImgStatus:s = ImgStatus.Ok;
+    if (p.interlaced) { s = raw decode_laced(src, p, f, @z, table[0i64...1024i64], k, b); }
+    else              { s = raw decode_plain(src, p, f, @z, table[0i64...1024i64], k, b); }
+    if (s != ImgStatus.Ok) { pass s; }
+    uint32:warnings = 0u32;
+    s = raw inflate_ends(f, @z, src, @warnings);
+    k.warnings = k.warnings | warnings;
+    drop refund(b, INFLATER_BYTES);
+    pass s;
+};
+
+pub func:png_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
+    PngInfo:p = raw png_parse(src);
+    if (p.status != ImgStatus.Ok) { pass p.status; }
+    if (p.data == 0i64) { pass ImgStatus.ErrTruncatedData; }
+    if ((k.w != p.w) || (k.h != p.h)) { pass ImgStatus.ErrInvalidArgument; }
+    Feed:f = raw feed_from(IDAT, p.data, 0i64);
+    pass (raw decode_image(src, p, @f, k, b));
+};
+
+// --- Encoding --------------------------------------------------------------
+
+fixed int64:IDAT_MAX = 65536i64;
+
+func:put_be32 = NIL(uint8[]:dst, int64:at, int64:v) never fails {
+    dst[at] = (v >> 24i64) =>! uint8;
+    dst[at + 1i64] = (v >> 16i64) =>! uint8;
+    dst[at + 2i64] = (v >> 8i64) =>! uint8;
+    dst[at + 3i64] = v =>! uint8;
+    pass NIL;
+};
+
+// Finishes the chunk that begins at `at` and has `len` bytes of data already in place. Gives the place behind it.
+func:close_chunk = int64(uint8[]:dst, int64:at, int64:kind, int64:len) never fails {
+    drop put_be32(dst, at, len);
+    drop put_be32(dst, at + 4i64, kind);
+    uint32:sum = raw crc32_update(CRC32_INIT, dst[(at + 4i64)...(at + 8i64 + len)]);
+    drop put_be32(dst, at + 8i64 + len, sum => int64);
+    pass (at + 12i64 + len);
+};
+
+// Enough for a surface of this format, whatever its pixels are.
+pub func:png_bound = int64(int64:w, int64:h, PixelFormat:f) pure never fails {
+    int64:bytes = raw bytes_per_pixel(f);
+    if (f == PixelFormat.RgbaQ16Linear) { bytes = 8i64; }
+    int64:most = raw deflate_bound(h * (1i64 + w * bytes));
+    pass (58i64 + most + 12i64 * (most / IDAT_MAX + 2i64));
+};
+
+func:all_opaque = bool(ImageSurface:info, fixed uint8[]:px, int64:cell) never fails {
+    int64:w = info.width => int64;
+    int64:h = info.height => int64;
+    int64:stride = info.stride_bytes => int64;
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        uint32:all = 65535u32;
+        int64:x = 0i64;
+        while (x < w) decreases (w - x) {
+            int64:at = y * stride + x * cell;
+            if (cell == 4i64)      { all = all & (((px[at + 3i64] => uint32) << 8u32) | 255u32); }
+            else if (cell == 8i64) { all = all & (raw load_u16(px, at + 6i64)); }
+            else if ((raw load_le32(px, at + 12i64)) != 65536u32) { all = 0u32; }
+            x = x + 1i64;
+        }
+        if (all != 65535u32) { pass false; }
+        y = y + 1i64;
+    }
+    pass true;
+};
+
+// 8 bits a sample, or 16 for the two wide formats. Alpha is left out when every pixel is opaque. Levels are those of deflate, 0 to
+// 9. The same pixels always give the same bytes: there is no time and no name in the file.
+pub func:png_encode = EncodeResult(ImageSurface:info, fixed uint8[]:px, int32:level, uint8[]:dst) never fails {
+    int64:w = info.width => int64;
+    int64:h = info.height => int64;
+    if (dst.len < (raw png_bound(w, h, info.format))) { pass EncodeResult{ status: ImgStatus.ErrOutputTooSmall, bytes_written: 0i64 }; }
+    int64:cell = raw bytes_per_pixel(info.format);
+    bool:wide = cell >= 8i64;
+    int64:kind = RGB_ALPHA;
+    int64:samples = 4i64;
+    if (cell == 1i64)      { kind = GREY; samples = 1i64; }
+    else if (cell == 2i64) { kind = GREY_ALPHA; samples = 2i64; }
+    else if (cell == 3i64) { kind = RGB; samples = 3i64; }
+    else if (raw all_opaque(info, px, cell)) { kind = RGB; samples = 3i64; }
+    int64:step = samples * (is (wide) : 2i64 : 1i64);
+
+    uint8[8]:mark = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8];
+    drop copy_bytes(dst, 0i64, mark[0i64...8i64], 0i64, 8i64);
+    drop put_be32(dst, 16i64, w);
+    drop put_be32(dst, 20i64, h);
+    dst[24i64] = is (wide) : 16u8 : 8u8;
+    dst[25i64] = kind =>! uint8;
+    dst[26i64] = 0u8;
+    dst[27i64] = 0u8;
+    dst[28i64] = 0u8;
+    int64:at = raw close_chunk(dst, 8i64, IHDR, 13i64);
+    dst[at + 8i64] = 0u8;                                       // perceptual
+    at = raw close_chunk(dst, at, SRGB, 1i64);
+
+    int64:stride = info.stride_bytes => int64;
+    int64:used = w * cell;
+    int64:n = w * step;
+    buffer:rgba = buffer_new(w * 8i64);
+    buffer:rows = buffer_new(2i64 * n);                         // the row above and this one, in turn
+    buffer:one = buffer_new(n + 1i64);
+    buffer:two = buffer_new(n + 1i64);
+    Deflater:z = raw deflate_open(level);
+    int64:held = 0i64;                                          // bytes in the IDAT chunk that begins at `at`
+    int64:y = 0i64;
+    ZStep:r = ZStep{ status: ImgStatus.Ok, bytes_read: 0i64, bytes_written: 0i64, done: false };
+    while (y < h) decreases (h - y) {
+        fixed uint8[]:line = px[(y * stride)...(y * stride + used)];
+        int64:to = (y & 1i64) * n;
+        int64:above = n - to;
+        if (cell <= 3i64) { drop copy_bytes(rows[0i64...(2i64 * n)], to, line, 0i64, n); }
+        else {
+            if (info.format == PixelFormat.RgbaQ16Linear) { drop row_16_of_linear(rgba[0i64...(w * 8i64)], line, w); }
+            else if (wide) { drop copy_bytes(rgba[0i64...(w * 8i64)], 0i64, line, 0i64, used); }
+            else { drop row_to_rgba8(rgba[0i64...(w * 4i64)], line, w, info.format); }
+            int64:x = 0i64;
+            while (x < w) decreases (w - x) {
+                int64:i = 0i64;
+                while (i < samples) decreases (samples - i) {
+                    if (wide) {                                 // the more significant byte goes first
+                        rows[to + (x * samples + i) * 2i64] = rgba[x * 8i64 + i * 2i64 + 1i64];
+                        rows[to + (x * samples + i) * 2i64 + 1i64] = rgba[x * 8i64 + i * 2i64];
+                    } else { rows[to + x * samples + i] = rgba[x * 4i64 + i]; }
+                    i = i + 1i64;
+                }
+                x = x + 1i64;
+            }
+        }
+        bool:second = raw filter_row(rows[0i64...(2i64 * n)], to, above, n, step, one[0i64...(n + 1i64)], two[0i64...(n + 1i64)]);
+        bool:is_last = y == h - 1i64;
+        int64:from = 0i64;
+        int64:fuel = dst.len + n + 2i64;
+        while (((from <= n) || is_last) && (!r.done) && (fuel > 0i64)) decreases fuel {
+            fuel = fuel - 1i64;
+            if (held == IDAT_MAX) { at = raw close_chunk(dst, at, IDAT, held); held = 0i64; }
+            int64:stop = is (at + 8i64 + IDAT_MAX < dst.len) : (at + 8i64 + IDAT_MAX) : dst.len;
+            uint8[]:room = dst[(at + 8i64 + held)...stop];
+            if (second) { r = raw deflate_step(@z, two[from...(n + 1i64)], room, is_last); }
+            else        { r = raw deflate_step(@z, one[from...(n + 1i64)], room, is_last); }
+            if (r.status != ImgStatus.Ok) { pass EncodeResult{ status: r.status, bytes_written: 0i64 }; }
+            from = from + r.bytes_read;
+            held = held + r.bytes_written;
+        }
+        y = y + 1i64;
+    }
+    if (held > 0i64) { at = raw close_chunk(dst, at, IDAT, held); }
+    at = raw close_chunk(dst, at, IEND, 0i64);
+    pass EncodeResult{ status: ImgStatus.Ok, bytes_written: at };
+};

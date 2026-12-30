@@ -60,6 +60,7 @@ func:encode = NIL(ImgSession->:s, ImgFormat:f, int64[6]:n, fixed uint8[]:src) ne
     pick (f) {
         (ImgFormat.Netpbm) { most = raw encode_netpbm_bound(w, h, px); },
         (ImgFormat.Tga)    { most = raw encode_tga_bound(w, h, px); },
+        (ImgFormat.Png)    { most = raw encode_png_bound(w, h, px); },
         (*)                { most = raw encode_qoi_bound(w, h, px); }
     }
     buffer:out = buffer_new(most);
@@ -68,6 +69,7 @@ func:encode = NIL(ImgSession->:s, ImgFormat:f, int64[6]:n, fixed uint8[]:src) ne
         pick (f) {
             (ImgFormat.Netpbm) { e = raw encode_netpbm(s, r.image, out[0i64...most]); },
             (ImgFormat.Tga)    { e = raw encode_tga(s, r.image, n[3i64] == 1i64, out[0i64...most]); },
+            (ImgFormat.Png)    { e = raw encode_png(s, r.image, n[3i64] =>! int32, out[0i64...most]); },
             (*)                { e = raw encode_qoi(s, r.image, out[0i64...most]); }
         }
     }

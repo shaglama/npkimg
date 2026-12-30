@@ -1,0 +1,36 @@
+mod:exif;
+
+// The orientation in Exif data, as JPEG, PNG and WebP files carry it.
+use "../session/byte_cursor.npk".*;
+
+fixed int64:TAG_ORIENTATION = 274i64;
+fixed int64:TYPE_SHORT = 3i64;
+fixed int64:TYPE_LONG = 4i64;
+
+// 1 to 8, and 1 for data that is damaged or says nothing. Only the first directory describes the image itself, so no chain of
+// directories is followed, and none can lead in a circle.
+pub func:exif_orientation = int64(fixed uint8[]:data) never fails {
+    int64:base = is (raw starts_with(data, 0i64, "Exif")) : 6i64 : 0i64;       // JPEG has "Exif" and two zeros in front, others may
+    bool:little = raw starts_with(data, base, "II");
+    if ((!little) && (!(raw starts_with(data, base, "MM")))) { pass 1i64; }
+    Cursor:c = raw cursor_at(base + 2i64);
+    int64:magic = is (little) : (raw le16(@c, data)) : (raw be16(@c, data));
+    int64:first = is (little) : (raw le32(@c, data)) : (raw be32(@c, data));
+    if (c.short || (magic != 42i64)) { pass 1i64; }
+    c = raw cursor_at(base + first);
+    int64:count = is (little) : (raw le16(@c, data)) : (raw be16(@c, data));
+    while ((count > 0i64) && (!c.short)) decreases count {
+        int64:tag = is (little) : (raw le16(@c, data)) : (raw be16(@c, data));
+        int64:kind = is (little) : (raw le16(@c, data)) : (raw be16(@c, data));
+        discard(raw le32(@c, data));
+        int64:short_value = is (little) : (raw le16(@c, data)) : (raw be16(@c, data));
+        int64:rest = is (little) : (raw le16(@c, data)) : (raw be16(@c, data));
+        if ((!c.short) && (tag == TAG_ORIENTATION)) {
+            int64:v = is (kind == TYPE_SHORT) : short_value : (is ((kind == TYPE_LONG) && (!little)) : rest : short_value);
+            if ((kind != TYPE_SHORT) && (kind != TYPE_LONG)) { pass 1i64; }
+            pass (is ((v >= 1i64) && (v <= 8i64)) : v : 1i64);
+        }
+        count = count - 1i64;
+    }
+    pass 1i64;
+};

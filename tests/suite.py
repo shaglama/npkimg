@@ -108,10 +108,13 @@ class Program:
         found = [line for line in body if re.search(r"\b(half|bfloat|float|double|fp128|x86_fp80)\b", line)]
         assert body and not found, found[:3]
 
-    def prove(self, *entries: str, traps: str | None = None, domains: str = "") -> None:
+    def prove(self, *entries: str, traps: str | None = None, domains: str = "", models: tuple[str, ...] = ()) -> None:
         """Every check that NIKOS makes on what these functions reach is proven. Without names: nikos_proof_harness.
-        `domains="interval"` leaves out the manifest's domain, which takes long on large functions."""
+        `domains="interval"` leaves out the manifest's domain, which takes long on large functions. `models` are those of
+        scripts/verify_nikos.sh, without the `npk.` of both names."""
         extra = (["--traps", traps] if traps is not None else []) + (["--domains", domains] if domains else [])
+        for model in models:
+            extra += ["--model", "npk." + model.replace("=", "=npk.")]
         def one(entry: str) -> str:
             command = [SCRIPTS / "verify_nikos.sh", *extra, self.ir]
             if entry:

@@ -1,0 +1,76 @@
+mod:wp12_png_filters;
+
+// unfilter: bytes of a row, of a pixel, the filter; the bytes are the row above and then the row
+// filter: bytes of a row and of a pixel; the same
+// sizes: w, h, bits: the filtered size, plain and interlaced, and the widths and heights of the passes
+use "../src/codecs/png_filters.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+pub func:nikos_proof_harness = int32() never fails {
+    buffer:rows = buffer_new(80i64);
+    drop veil_bytes(rows[0i64...80i64]);
+    int64:n = raw veil_int(37i64, 0i64, 40i64);
+    int64:f = 0i64;
+    while (f < 6i64) decreases (6i64 - f) {
+        int64:s = 1i64;
+        while (s <= 8i64) decreases (8i64 - s) {
+            discard(raw unfilter_row(rows[0i64...80i64], 40i64, 0i64, n, s, f =>! uint8));
+            s = s + 1i64;
+        }
+        f = f + 1i64;
+    }
+    buffer:a = buffer_new(41i64);
+    buffer:b = buffer_new(41i64);
+    discard(raw filter_row(rows[0i64...80i64], 40i64, 0i64, n, 3i64, a[0i64...41i64], b[0i64...41i64]));
+    if ((raw filtered_size(raw veil_int(5i64, 1i64, 99i64), 7i64, 24i64, true)) < 0i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit (raw nikos_proof_harness()); }
+    string:what = raw arg(argv, 1i64);
+    FileBytes:file = raw load_file(raw arg(argv, 2i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        int64:n = c.n[0i64];
+        if (string_equals(what, "unfilter")) {
+            bool:ok = raw unfilter_row(file.bytes[c.from...c.to], n, 0i64, n, c.n[1i64], c.n[2i64] =>! uint8);
+            drop answer(is (ok) : 1i64 : 0i64, 0i64, 0i64, 0i64, file.bytes[(c.from + n)...c.to]);
+        } else if (string_equals(what, "filter")) {
+            buffer:a = buffer_new(n + 1i64);
+            buffer:b = buffer_new(n + 1i64);
+            bool:second = raw filter_row(file.bytes[c.from...c.to], n, 0i64, n, c.n[1i64], a[0i64...(n + 1i64)], b[0i64...(n + 1i64)]);
+            if (second) { drop answer(0i64, 0i64, 0i64, 0i64, b[0i64...(n + 1i64)]); } else { drop answer(0i64, 0i64, 0i64, 0i64, a[0i64...(n + 1i64)]); }
+        } else {
+            int64:p = c.n[3i64];
+            AdamPass:a = raw adam_pass(p, n, c.n[1i64]);
+            drop answer(raw filtered_size(n, c.n[1i64], c.n[2i64], false), raw filtered_size(n, c.n[1i64], c.n[2i64], true), a.w * 65536i64 + a.h, raw laced_most(n, c.n[1i64], c.n[2i64]), file.bytes[0i64...0i64]);
+        }
+        at = c.to;
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

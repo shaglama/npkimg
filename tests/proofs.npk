@@ -6,7 +6,9 @@ use "../src/session/row_sink.npk".*;
 use "../src/session/byte_cursor.npk".*;
 use "../src/codecs/bmp_ico_cur.npk".*;
 use "../src/codecs/netpbm_tga.npk".*;
+use "../src/codecs/png_apng.npk".*;
 use "../src/codecs/qoi.npk".*;
+use "../src/contracts/compress_port.npk".{Inflater, ZStep};
 use "./veil.npk".*;
 
 fixed int64:ROOM = 96i64;
@@ -113,6 +115,60 @@ pub func:bmp_harness = int32() never fails {
     pass 0i32;
 };
 
+// What NIKOS sees in place of the inflater of npkcompress, which has proofs of its own: any bytes, any progress and any
+// result. Only the analysis uses it.
+pub func:inflate_model = ZStep(Inflater->:f, fixed uint8[]:src, uint8[]:dst, bool:is_last) never fails {
+    drop veil_bytes(dst);
+    int64:how = raw veil_int(0i64, 0i64, 3i64);
+    ImgStatus:s = is (how == 0i64) : ImgStatus.Ok : (is (how == 1i64) : ImgStatus.ErrTruncatedData : ImgStatus.ErrCorruptData);
+    pass ZStep{ status: s, bytes_read: raw veil_int(0i64, 0i64, src.len), bytes_written: raw veil_int(0i64, 0i64, dst.len), done: (how == 3i64) };
+};
+
+pub func:png_parse_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    discard(raw png_head(src[0i64...n]));
+    pass 0i32;
+};
+
+pub func:png_icc_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    Budget:b = raw budget();
+    buffer:icc = raw png_icc(src[0i64...n], @b);
+    if (icc.len < 0i64) { pass 1i32; }
+    pass 0i32;
+};
+
+// The pixels of one kind of image. What the chunks say of colours is any, and so are their places.
+func:png_pixels = NIL(int64:kind, int64:depth, int64:bits, bool:laced) never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    PngInfo:p = raw png_error(ImgStatus.Ok);
+    p.w = 5i64;
+    p.h = 3i64;
+    p.kind = kind;
+    p.depth = depth;
+    p.bits = bits;
+    p.interlaced = laced;
+    p.palette = raw veil_int(41i64, 0i64, ROOM);
+    p.colors = raw veil_int(2i64, 0i64, 256i64);
+    p.trns = raw veil_int(41i64, 0i64, ROOM);
+    p.trns_len = raw veil_int(2i64, 0i64, 256i64);
+    Budget:b = raw budget();
+    RowSink:k = raw plain_sink(5i64, 3i64);
+    Feed:f = raw feed_from(1229209940i64, raw veil_int(33i64, 0i64, ROOM), 0i64);
+    discard(raw decode_image(src[0i64...n], p, @f, @k, @b));
+    pass NIL;
+};
+
+pub func:png_palette_harness = int32() never fails { drop png_pixels(3i64, 2i64, 2i64, true);   pass 0i32; };
+pub func:png_grey_harness    = int32() never fails { drop png_pixels(0i64, 8i64, 8i64, false);  pass 0i32; };
+pub func:png_rgb_harness     = int32() never fails { drop png_pixels(2i64, 8i64, 24i64, false); pass 0i32; };
+pub func:png_rgba_harness    = int32() never fails { drop png_pixels(6i64, 8i64, 32i64, true);  pass 0i32; };
+pub func:png_wide_harness    = int32() never fails { drop png_pixels(2i64, 16i64, 48i64, true); pass 0i32; };
+pub func:png_grey_alpha_harness = int32() never fails { drop png_pixels(4i64, 16i64, 32i64, false); pass 0i32; };
+
 func:surface = ImageSurface(PixelFormat:f) pure never fails {
     pass ImageSurface{ id: NO_IMAGE, width: 5i32, height: 3i32, stride_bytes: (raw stride_of(5i64, f)) =>! int32, format: f, cicp: CICP_SRGB,
                        exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: 3i64 * (raw stride_of(5i64, f)) };
@@ -134,7 +190,9 @@ pub func:encode_harness = int32() never fails {
 
 func:main = int32(cstring[]:argv) {
     int32:bad = (raw sink_turn_harness()) + (raw sink_turn_90_harness()) + (raw sink_wide_harness()) + (raw sink_reduce_harness()) + (raw netpbm_harness())
-              + (raw tga_harness()) + (raw qoi_harness()) + (raw encode_harness()) + (raw bmp_harness());
+              + (raw tga_harness()) + (raw qoi_harness()) + (raw encode_harness()) + (raw bmp_harness()) + (raw png_parse_harness()) + (raw png_icc_harness())
+              + (raw png_palette_harness()) + (raw png_grey_harness()) + (raw png_rgb_harness()) + (raw png_rgba_harness()) + (raw png_wide_harness())
+              + (raw png_grey_alpha_harness());
     exit bad;
 };
 
