@@ -253,14 +253,23 @@ pub func:row_narrow = NIL(uint8[]:dst, fixed uint8[]:src, int64:n, DitherMode:di
     pass NIL;
 };
 
+// One pixel in premultiplied linear light: of 8 bits as a little-endian word, or of 16 bits at a place in a row.
+pub func:light_of_rgba8 = simd<int32, 4>(uint32:p) never fails {
+    pass (raw q16_of(SRGB8_TO_LINEAR_Q16[(p & 255u32) => int64], SRGB8_TO_LINEAR_Q16[((p >> 8u32) & 255u32) => int64],
+                     SRGB8_TO_LINEAR_Q16[((p >> 16u32) & 255u32) => int64], raw alpha_q16((p >> 24u32) =>! uint8)));
+};
+
+pub func:light_of_rgba16 = simd<int32, 4>(fixed uint8[]:src, int64:at) never fails {
+    uint32:a = raw load_u16(src, at + 6i64);
+    pass (raw q16_of(raw light_of_u16(raw load_u16(src, at)), raw light_of_u16(raw load_u16(src, at + 2i64)),
+                     raw light_of_u16(raw load_u16(src, at + 4i64)), a + (a >> 15u32)));
+};
+
 // Rgba16Unorm to RgbaQ16Linear, and back.
 pub func:row_linear_of_16 = NIL(uint8[]:dst, fixed uint8[]:src, int64:n) never fails {
     int64:i = 0i64;
     while (i < n) decreases (n - i) {
-        int64:at = i * 8i64;
-        uint32:a = raw load_u16(src, at + 6i64);
-        drop store_q16(dst, i * 16i64, raw q16_of(raw light_of_u16(raw load_u16(src, at)), raw light_of_u16(raw load_u16(src, at + 2i64)),
-                                                 raw light_of_u16(raw load_u16(src, at + 4i64)), a + (a >> 15u32)));
+        drop store_q16(dst, i * 16i64, raw light_of_rgba16(src, i * 8i64));
         i = i + 1i64;
     }
     pass NIL;

@@ -1,0 +1,130 @@
+mod:npkimg_api;
+
+// The file other repositories import. Images live in an ImgSession and are named by handles. Nothing here traps on the
+// bytes of a file: what is wrong with them is the status of the result.
+pub use "../session/img_session.npk".*;
+use "../session/byte_cursor.npk".*;
+use "../session/row_sink.npk".*;
+use "../color/premul_swizzle.npk".*;
+use "../codecs/netpbm_tga.npk".*;
+use "../codecs/qoi.npk".*;
+
+func:codec_head = ImageHead(ImgFormat:f, fixed uint8[]:src) never fails {
+    pick (f) {
+        (ImgFormat.Netpbm) { pass (raw netpbm_head(src)); },
+        (ImgFormat.Tga)    { pass (raw tga_head(src)); },
+        (ImgFormat.Qoi)    { pass (raw qoi_head(src)); },
+        (*)                { pass (raw bad_head(ImgStatus.ErrUnsupportedFormat, f)); }
+    }
+};
+
+func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
+    pick (f) {
+        (ImgFormat.Netpbm) { pass (raw netpbm_decode(src, k, b)); },
+        (ImgFormat.Tga)    { pass (raw tga_decode(src, k, b)); },
+        (ImgFormat.Qoi)    { pass (raw qoi_decode(src, k, b)); },
+        (*)                { pass ImgStatus.ErrUnsupportedFormat; }
+    }
+};
+
+func:refused = DecodeResult(ImgStatus:s) pure never fails { pass DecodeResult{ status: s, image: NO_IMAGE, warnings: 0u32 }; };
+
+// Decodes a file of a known format. The size is checked before anything is allocated.
+pub func:decode_as = DecodeResult(ImgSession->:s, ImgFormat:f, fixed uint8[]:bytes, ImageLimits:lim, DecodeOptions:opt) never fails {
+    ImageHead:head = raw codec_head(f, bytes);
+    if (head.info.status != ImgStatus.Ok) { pass (raw refused(head.info.status)); }
+    if ((opt.reduce_log2 < 0i32) || (opt.reduce_log2 > 3i32)) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
+    int64:w = head.info.width => int64;
+    int64:h = head.info.height => int64;
+    int64:turn = is (opt.apply_orientation) : head.orientation : 1i64;
+    ImgStatus:fits = raw check_dims(w, h, lim);
+    if ((fits == ImgStatus.Ok) && (turn >= 5i64)) { fits = raw check_dims(h, w, lim); }
+    if (fits != ImgStatus.Ok) { pass (raw refused(fits)); }
+
+    // The colour policy: convert what can be converted exactly, and say so where that isn't done.
+    ColorMove:move_to = raw color_move(head.cicp);
+    CicpTag:cicp = CICP_SRGB;
+    uint8:flags = head.color_flags;
+    uint32:warnings = head.warnings;
+    if (move_to.plan == ColorPlan.CannotConvert) { cicp = head.cicp; flags = flags | COLOR_NOT_CONVERTED; }
+    if ((flags & COLOR_NOT_CONVERTED) != 0u8) { warnings = warnings | WARN_COLOR_NOT_CONVERTED; }
+
+    Budget:b = raw session_budget(s, lim);
+    int64:reduce = opt.reduce_log2 => int64;
+    if (!(raw charge(@b, raw sink_cost(w, h, opt.out_format, reduce, turn)))) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
+    RowSink:k = raw sink_open(w, h, opt.out_format, reduce, turn, move_to);
+    ImgStatus:done = raw codec_decode(f, bytes, @k, @b);
+    if (done != ImgStatus.Ok) { pass (raw refused(done)); }
+    warnings = warnings | k.warnings;
+    ImageSurface:info = raw sink_surface(@k, cicp, flags, is (opt.apply_orientation) : 1u8 : (head.orientation =>! uint8));
+    ImageId:id = raw session_add(s, info, move(k.out), buffer_new(0i64));
+    if (id.i == NO_IMAGE.i) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
+    pass DecodeResult{ status: ImgStatus.Ok, image: id, warnings: warnings };
+};
+
+// Copies pixels from outside into the session, in the same format or another. Rows are `stride_bytes` apart.
+pub func:import_raw = DecodeResult(ImgSession->:s, PixelFormat:from, int32:w, int32:h, int32:stride_bytes, fixed uint8[]:px,
+                                   ImageLimits:lim, PixelFormat:out_format) never fails {
+    int64:n = w => int64;
+    int64:rows = h => int64;
+    ImgStatus:fits = raw check_dims(n, rows, lim);
+    if (fits != ImgStatus.Ok) { pass (raw refused(fits)); }
+    int64:used = n * (raw bytes_per_pixel(from));
+    int64:stride = stride_bytes => int64;
+    if ((stride < used) || (px.len < stride * (rows - 1i64) + used)) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
+    int64:out_stride = raw stride_of(n, out_format);
+    int64:out_used = n * (raw bytes_per_pixel(out_format));
+    Budget:b = raw session_budget(s, lim);
+    if (!((raw charge(@b, out_stride * rows)) && (raw charge(@b, n * 24i64)))) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
+    if (!(raw spend(@b, n * rows))) { pass (raw refused(ImgStatus.ErrTickBudgetExceeded)); }
+    buffer:out = buffer_new(out_stride * rows);
+    buffer:eight = buffer_new(n * 4i64);
+    int64:y = 0i64;
+    while (y < rows) decreases (rows - y) {
+        fixed uint8[]:line = px[(y * stride)...(y * stride + used)];
+        uint8[]:to = out[(y * out_stride)...(y * out_stride + out_used)];
+        if (from == out_format) { drop copy_bytes(to, 0i64, line, 0i64, used); }
+        else if ((from == PixelFormat.Rgba16Unorm) && (out_format == PixelFormat.RgbaQ16Linear)) { drop row_linear_of_16(to, line, n); }
+        else if ((from == PixelFormat.RgbaQ16Linear) && (out_format == PixelFormat.Rgba16Unorm)) { drop row_16_of_linear(to, line, n); }
+        else {
+            drop row_to_rgba8(eight[0i64...(n * 4i64)], line, n, from);
+            drop row_from_rgba8(to, eight[0i64...(n * 4i64)], n, out_format);
+        }
+        y = y + 1i64;
+    }
+    ImageSurface:info = ImageSurface{ id: NO_IMAGE, width: w, height: h, stride_bytes: out_stride =>! int32, format: out_format, cicp: CICP_SRGB,
+                                      exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: out_stride * rows };
+    ImageId:id = raw session_add(s, info, move(out), buffer_new(0i64));
+    pass DecodeResult{ status: is (id.i == NO_IMAGE.i) : ImgStatus.ErrQuotaExceeded : ImgStatus.Ok, image: id, warnings: 0u32 };
+};
+
+func:unwritten = EncodeResult(ImgStatus:s) pure never fails { pass EncodeResult{ status: s, bytes_written: 0i64 }; };
+
+func:has_alpha = bool(PixelFormat:f) pure never fails { pass ((f != PixelFormat.R8Unorm) && (f != PixelFormat.Rgb8Srgb)); };
+
+// Each encoder needs a buffer of its bound, which is enough for any pixels.
+pub func:encode_qoi_bound = int64(int32:w, int32:h, PixelFormat:f) pure never fails {
+    pass (raw qoi_bound(w => int64, h => int64, raw has_alpha(f)));
+};
+
+pub func:encode_qoi = EncodeResult(ImgSession->:s, ImageId:id, uint8[]:dst) never fails {
+    ImageSurface:info = raw image_surface(s, id);
+    if (info.id.i == NO_IMAGE.i) { pass (raw unwritten(ImgStatus.ErrInvalidArgument)); }
+    pass (raw qoi_encode(info, raw image_pixels(s, id), raw has_alpha(info.format), dst));
+};
+
+pub func:encode_netpbm_bound = int64(int32:w, int32:h, PixelFormat:f) pure never fails { pass (raw netpbm_bound(w => int64, h => int64, f)); };
+
+pub func:encode_netpbm = EncodeResult(ImgSession->:s, ImageId:id, uint8[]:dst) never fails {
+    ImageSurface:info = raw image_surface(s, id);
+    if (info.id.i == NO_IMAGE.i) { pass (raw unwritten(ImgStatus.ErrInvalidArgument)); }
+    pass (raw netpbm_encode(info, raw image_pixels(s, id), dst));
+};
+
+pub func:encode_tga_bound = int64(int32:w, int32:h, PixelFormat:f) pure never fails { pass (raw tga_bound(w => int64, h => int64, f)); };
+
+pub func:encode_tga = EncodeResult(ImgSession->:s, ImageId:id, bool:rle, uint8[]:dst) never fails {
+    ImageSurface:info = raw image_surface(s, id);
+    if (info.id.i == NO_IMAGE.i) { pass (raw unwritten(ImgStatus.ErrInvalidArgument)); }
+    pass (raw tga_encode(info, raw image_pixels(s, id), rle, dst));
+};

@@ -1,0 +1,124 @@
+mod:images;
+
+// The facade, for all drivers that decode or encode files. The first number of a case is what is done:
+//   decode FORMAT: out format, reduction, whether to turn it upright, the quota in bytes (0 = the default), the icon's size
+//   encode FORMAT: pixel format, width, height, an option of the encoder. The bytes are rows without gaps
+//   import: pixel format, out format, width, height, gap between rows
+// An image is answered as status, width, height, warnings and rows without gaps.
+use "../src/api/npkimg_api.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+fixed PixelFormat[9]:PIXELS = [PixelFormat.R8Unorm, PixelFormat.Rg8Unorm, PixelFormat.Rgb8Srgb, PixelFormat.Rgba8Srgb, PixelFormat.Bgra8Srgb,
+                               PixelFormat.Rgba8Premul, PixelFormat.Bgra8Premul, PixelFormat.Rgba16Unorm, PixelFormat.RgbaQ16Linear];
+fixed ImgFormat[11]:FORMATS = [ImgFormat.Unknown, ImgFormat.Netpbm, ImgFormat.Tga, ImgFormat.Qoi, ImgFormat.Bmp, ImgFormat.Ico, ImgFormat.Cur,
+                               ImgFormat.Png, ImgFormat.Gif, ImgFormat.Jpeg, ImgFormat.Webp];
+
+func:format_of = ImgFormat(string:name) never fails {
+    string[11]:names = ["Unknown", "Netpbm", "Tga", "Qoi", "Bmp", "Ico", "Cur", "Png", "Gif", "Jpeg", "Webp"];
+    int64:i = 0i64;
+    while (i < 11i64) decreases (11i64 - i) { if (string_equals(name, names[i])) { pass FORMATS[i]; } i = i + 1i64; }
+    pass ImgFormat.Unknown;
+};
+
+func:show = NIL(ImgSession->:s, DecodeResult:r) never fails {
+    ImageSurface:info = raw image_surface(s, r.image);
+    int64:used = (info.width => int64) * (raw bytes_per_pixel(info.format));
+    int64:h = info.height => int64;
+    int64:stride = info.stride_bytes => int64;
+    buffer:rows = buffer_new(used * h);
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        int64:x = 0i64;
+        fixed uint8[]:px = raw image_pixels(s, r.image);
+        while (x < used) decreases (used - x) { rows[y * used + x] = px[y * stride + x]; x = x + 1i64; }
+        y = y + 1i64;
+    }
+    drop answer(r.status =>! int64, info.width => int64, h, r.warnings => int64, rows[0i64...rows.len]);
+    pass NIL;
+};
+
+func:decode = NIL(ImgSession->:s, ImgFormat:f, int64[6]:n, fixed uint8[]:src) never fails {
+    ImageLimits:lim = DEFAULT_GUI_IMAGE_LIMITS;
+    if (n[3i64] > 0i64) { lim.max_alloc_bytes = n[3i64]; }
+    DecodeOptions:opt = DecodeOptions{ out_format: PIXELS[n[0i64]], reduce_log2: n[1i64] =>! int32, apply_orientation: n[2i64] == 1i64,
+                                       icon_target_px: n[4i64] =>! int32 };
+    int64:before = s.held;
+    DecodeResult:r = raw decode_as(s, f, src, lim, opt);
+    if ((r.status != ImgStatus.Ok) && ((s.held != before) || (r.image.i != 0i64))) { drop say(STDERR, "a refused file left something behind"); }
+    drop show(s, r);
+    drop image_release(s, r.image);
+    pass NIL;
+};
+
+func:encode = NIL(ImgSession->:s, ImgFormat:f, int64[6]:n, fixed uint8[]:src) never fails {
+    PixelFormat:px = PIXELS[n[0i64]];
+    int32:w = n[1i64] =>! int32;
+    int32:h = n[2i64] =>! int32;
+    DecodeResult:r = raw import_raw(s, px, w, h, (n[1i64] * (raw bytes_per_pixel(px))) =>! int32, src, DEFAULT_GUI_IMAGE_LIMITS, px);
+    int64:most = 0i64;
+    pick (f) {
+        (ImgFormat.Netpbm) { most = raw encode_netpbm_bound(w, h, px); },
+        (ImgFormat.Tga)    { most = raw encode_tga_bound(w, h, px); },
+        (*)                { most = raw encode_qoi_bound(w, h, px); }
+    }
+    buffer:out = buffer_new(most);
+    EncodeResult:e = EncodeResult{ status: r.status, bytes_written: 0i64 };
+    if (r.status == ImgStatus.Ok) {
+        pick (f) {
+            (ImgFormat.Netpbm) { e = raw encode_netpbm(s, r.image, out[0i64...most]); },
+            (ImgFormat.Tga)    { e = raw encode_tga(s, r.image, n[3i64] == 1i64, out[0i64...most]); },
+            (*)                { e = raw encode_qoi(s, r.image, out[0i64...most]); }
+        }
+    }
+    drop answer(e.status =>! int64, most, 0i64, 0i64, out[0i64...e.bytes_written]);
+    drop image_release(s, r.image);
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 0i32; }
+    string:what = raw arg(argv, 1i64);
+    ImgFormat:f = raw format_of(raw arg(argv, 2i64));
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    ImgSession:s = raw session_new();
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        fixed uint8[]:src = file.bytes[c.from...c.to];
+        if (string_equals(what, "decode"))      { drop decode(@s, f, c.n, src); }
+        else if (string_equals(what, "encode")) { drop encode(@s, f, c.n, src); }
+        else {
+            PixelFormat:from = PIXELS[c.n[0i64]];
+            int64:stride = c.n[2i64] * (raw bytes_per_pixel(from)) + c.n[4i64];
+            DecodeResult:r = raw import_raw(@s, from, c.n[2i64] =>! int32, c.n[3i64] =>! int32, stride =>! int32, src, DEFAULT_GUI_IMAGE_LIMITS, PIXELS[c.n[1i64]]);
+            drop show(@s, r);
+            drop image_release(@s, r.image);
+        }
+        at = c.to;
+    }
+    if (s.held != 0i64) { drop say(STDERR, "the session still holds bytes"); exit 3i32; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

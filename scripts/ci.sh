@@ -51,5 +51,10 @@ step "WP-01 session, handles and quota (AT-IMG-02)" python3 -B tests/wp01_sessio
 step "WP-02 formats, limits and byte helpers" python3 -B tests/wp02_contracts.py
 step "WP-03 npkcompress through one file (AT-IMG-04, AT-IMG-23)" python3 -B tests/wp03_compress.py
 step "WP-04 to WP-06 sRGB tables, pixel rows, primaries, JPEG colours (AT-IMG-05)" python3 -B tests/wp04_color.py
+step "WP-08 Netpbm and TGA (AT-IMG-06)" python3 -B tests/wp08_netpbm_tga.py
+step "WP-09 QOI (AT-IMG-07)" python3 -B tests/wp09_qoi.py
+if (( has_nikos )); then
+    step "proofs: every codec with a file of any bytes" python3 -B tests/proofs.py
+fi
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

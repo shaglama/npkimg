@@ -84,7 +84,7 @@ pub fixed ImageLimits:ICON_IMAGE_LIMITS = ImageLimits{
     max_width: 1024i64, max_height: 1024i64, max_pixels: 1048576i64,
     max_alloc_bytes: 16777216i64, max_anim_frames: 1i64, max_ticks: 100000000i64 };
 
-pub fixed int64:MAX_SIDE = 268435456i64;        // 2^28. With it no size below can overflow
+pub fixed int64:MAX_SIDE = 67108864i64;     // 2^26. With it a stride fits an int32, and no size can overflow
 
 // Whether an image of this size may be decoded at all. Every codec asks before it allocates.
 pub func:check_dims = ImgStatus(int64:w, int64:h, ImageLimits:lim) pure never fails {
@@ -120,6 +120,29 @@ pub struct:ImgHeaderInfo = {
     uint8:channels;                 // 1 to 4, as stored. A palette counts as the 3 or 4 that it holds
     bool:has_alpha;
     bool:is_animated;
+};
+
+// All that is known of an image before its pixels are decoded. Each codec has a function X_head that reads it without
+// allocating, and X_decode, which then hands the rows to a RowSink.
+#[derive(Copy)]
+pub struct:ImageHead = {
+    ImgHeaderInfo:info;
+    int64:orientation;              // 1 to 8, from the Exif data
+    CicpTag:cicp;                   // what the file declares, or CICP_SRGB
+    uint8:color_flags;              // COLOR_..., for a declaration that is not in cicp
+    uint32:warnings;
+};
+
+pub func:head_of = ImageHead(ImgStatus:status, ImgFormat:format, int64:w, int64:h, int64:bits, int64:channels, bool:has_alpha) pure never fails {
+    pass ImageHead{
+        info: ImgHeaderInfo{ status: status, format: format, width: w =>! int32, height: h =>! int32, bit_depth: bits =>! uint8,
+                             channels: channels =>! uint8, has_alpha: has_alpha, is_animated: false },
+        orientation: 1i64, cicp: CICP_SRGB, color_flags: 0u8, warnings: 0u32 };
+};
+
+// A header that can't be used, with the format it seems to have.
+pub func:bad_head = ImageHead(ImgStatus:status, ImgFormat:format) pure never fails {
+    pass (raw head_of(status, format, 0i64, 0i64, 0i64, 0i64, false));
 };
 
 #[derive(Copy)]

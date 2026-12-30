@@ -3,6 +3,7 @@ decoders. `python3 tests/suite.py --references` puts those into ~/.cache/npkimg 
 
 from concurrent.futures import ThreadPoolExecutor
 import atexit
+import hashlib
 from pathlib import Path
 import re
 import shutil
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -33,14 +35,38 @@ for modules in CACHE.glob(f"venv/lib/python3.{sys.version_info.minor}/site-packa
     sys.path.insert(0, str(modules))
 
 
+def sources_hash() -> str:
+    """Of everything that a program of the tests is built from."""
+    total = hashlib.sha256()
+    for folder in ROOT / "src", ROOT / "tests", ROOT / "scripts", ROOT.parent / "npkcompress/src":
+        for path in sorted(p for p in folder.rglob("*") if p.suffix in (".npk", ".sh")):
+            total.update(f"{path}\n".encode() + path.read_bytes())
+    total.update((ROOT / "nitpick.toml").read_bytes() + str(shutil.which("npkc")).encode())
+    return total.hexdigest()[:20]
+
+
 class Program:
-    """A Nitpick program, built at -O0 and -O2 into a folder of its own that is removed at exit."""
+    """A Nitpick program, built at -O0 and -O2. The build is kept in ~/.cache/npkimg/build until a source changes, so
+    that several drivers can share it."""
 
     def __init__(self, source: Path):
         self.folder = Path(tempfile.mkdtemp(prefix=f"npkimg-{source.stem}-"))
         atexit.register(shutil.rmtree, self.folder, ignore_errors=True)
-        command = [SCRIPTS / "build.sh", "-o", self.folder / "program", source]
-        self.prefix = Path(subprocess.check_output(command, text=True).strip())
+        builds = CACHE / "build"
+        kept = builds / f"{sources_hash()}-{source.stem}"
+        if not kept.is_dir():
+            builds.mkdir(parents=True, exist_ok=True)
+            subprocess.run([SCRIPTS / "build.sh", "-o", self.folder / "program", source], check=True, stdout=subprocess.DEVNULL)
+            for old in builds.iterdir():
+                if time.time() - old.stat().st_mtime > 3600 and not old.name.startswith(sources_hash()):
+                    shutil.rmtree(old, ignore_errors=True)
+            half = Path(tempfile.mkdtemp(dir=builds))
+            shutil.copytree(self.folder / "program", half, dirs_exist_ok=True)
+            try:
+                half.rename(kept)
+            except OSError:         # another driver was faster
+                shutil.rmtree(half)
+        self.prefix = kept / source.stem
         self.ir = Path(f"{self.prefix}.ll")
 
     def run(self, *args, level: str = "O2", status: int | None = 0, timeout: float = 600) -> bytes:
@@ -58,14 +84,15 @@ class Program:
         assert plain == fast, f"{self.prefix.name} {args}: -O0 and -O2 differ"
         return fast
 
-    def batch(self, what: str, cases: list[tuple], both: bool = False) -> list[tuple]:
+    def batch(self, what: str | list[str], cases: list[tuple], both: bool = False) -> list[tuple]:
         """Runs many cases in one process (tests/batch.npk). A case is up to six integers and then bytes, an answer is
         four integers and then bytes."""
         with tempfile.NamedTemporaryFile(dir=self.folder) as file:
             for *numbers, data in cases:
                 file.write(struct.pack("<7q", len(data), *numbers, *[0] * (6 - len(numbers))) + data)
             file.flush()
-            out = self.both(what, file.name) if both else self.run(what, file.name)
+            command = [*([what] if isinstance(what, str) else what), file.name]
+            out = self.both(*command) if both else self.run(*command)
         answers, at = [], 0
         while at < len(out):
             size, *numbers = struct.unpack_from("<5q", out, at)

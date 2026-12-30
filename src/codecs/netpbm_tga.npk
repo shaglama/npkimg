@@ -1,0 +1,445 @@
+mod:netpbm_tga;
+
+// The plain formats: PBM, PGM, PPM and PAM of Netpbm (P1 to P7), and Truevision TGA.
+use "../session/row_sink.npk".*;
+use "../session/byte_cursor.npk".*;
+use "../color/premul_swizzle.npk".*;
+
+// --- Netpbm ----------------------------------------------------------------
+
+fixed int64:MAX_TOKEN = 1000000000i64;      // no number in these files is larger
+
+func:is_space = bool(uint8:c) pure never fails { pass ((c == 32u8) || ((c >= 9u8) && (c <= 13u8))); };
+
+// Moves over white space and comments. A comment runs from # to the end of its line.
+func:skip_space = NIL(Cursor->:c, fixed uint8[]:src) never fails {
+    bool:comment = false;
+    while (c.pos < src.len) decreases (src.len - c.pos) {
+        uint8:v = src[c.pos];
+        if (comment) { if ((v == 10u8) || (v == 13u8)) { comment = false; } }
+        else if (v == 35u8) { comment = true; }
+        else if (!(raw is_space(v))) { break; }
+        c.pos = c.pos + 1i64;
+    }
+    pass NIL;
+};
+
+// The next number, or -1. `digits` limits its length, for the 0 and 1 of P1 that need no space between them.
+func:next_number = int64(Cursor->:c, fixed uint8[]:src, int64:digits) never fails {
+    drop skip_space(c, src);
+    int64:v = -1i64;
+    int64:left = digits;
+    while ((left > 0i64) && (c.pos < src.len)) decreases left {
+        int64:d = (src[c.pos] => int64) - 48i64;
+        if ((d < 0i64) || (d > 9i64)) { break; }
+        v = (is (v < 0i64) : 0i64 : v) * 10i64 + d;
+        if (v > MAX_TOKEN) { pass -1i64; }
+        c.pos = c.pos + 1i64;
+        left = left - 1i64;
+    }
+    if (c.pos >= src.len) { c.short = true; }
+    pass v;
+};
+
+#[derive(Copy)]
+struct:PnmHead = { ImgStatus:status; int64:kind; int64:w; int64:h; int64:depth; int64:maxval; int64:data; };
+
+func:pnm_error = PnmHead(ImgStatus:s) pure never fails {
+    pass PnmHead{ status: s, kind: 0i64, w: 0i64, h: 0i64, depth: 0i64, maxval: 0i64, data: 0i64 };
+};
+
+// The word at the cursor, up to the next white space.
+func:word_is = bool(fixed uint8[]:src, int64:at, string:word) never fails {
+    int64:after = at + string_byte_length(word);
+    if (!(raw starts_with(src, at, word))) { pass false; }
+    pass ((after >= src.len) || (raw is_space(src[after])));
+};
+
+func:pam_head = PnmHead(fixed uint8[]:src) never fails {
+    PnmHead:p = PnmHead{ status: ImgStatus.Ok, kind: 7i64, w: -1i64, h: -1i64, depth: -1i64, maxval: -1i64, data: 0i64 };
+    Cursor:c = raw cursor_at(2i64);
+    while (c.pos < src.len) decreases (src.len - c.pos) {
+        int64:begin = c.pos;
+        drop skip_space(@c, src);
+        if (raw word_is(src, c.pos, "ENDHDR")) {
+            c.pos = c.pos + 6i64;
+            if (c.pos >= src.len) { pass (raw pnm_error(ImgStatus.ErrTruncatedHeader)); }
+            p.data = c.pos + 1i64;
+            if ((p.w < 0i64) || (p.h < 0i64) || (p.depth < 1i64) || (p.maxval < 0i64)) { pass (raw pnm_error(ImgStatus.ErrInvalidHeader)); }
+            pass p;
+        }
+        if (raw word_is(src, c.pos, "WIDTH"))       { c.pos = c.pos + 5i64; p.w = raw next_number(@c, src, 11i64); }
+        else if (raw word_is(src, c.pos, "HEIGHT")) { c.pos = c.pos + 6i64; p.h = raw next_number(@c, src, 11i64); }
+        else if (raw word_is(src, c.pos, "DEPTH"))  { c.pos = c.pos + 5i64; p.depth = raw next_number(@c, src, 11i64); }
+        else if (raw word_is(src, c.pos, "MAXVAL")) { c.pos = c.pos + 6i64; p.maxval = raw next_number(@c, src, 11i64); }
+        else if (raw word_is(src, c.pos, "TUPLTYPE")) {         // the depth says enough
+            while (c.pos < src.len) decreases (src.len - c.pos) { if (src[c.pos] == 10u8) { break; } c.pos = c.pos + 1i64; }
+        } else if (c.pos < src.len) { pass (raw pnm_error(ImgStatus.ErrInvalidHeader)); }
+        if (c.pos <= begin) { pass (raw pnm_error(ImgStatus.ErrInvalidHeader)); }
+    }
+    pass (raw pnm_error(ImgStatus.ErrTruncatedHeader));
+};
+
+func:pnm_head = PnmHead(fixed uint8[]:src) never fails {
+    if (src.len < 3i64) { pass (raw pnm_error(ImgStatus.ErrTruncatedHeader)); }
+    int64:kind = (src[1i64] => int64) - 48i64;
+    if ((src[0i64] != 80u8) || (kind < 1i64) || (kind > 7i64)) { pass (raw pnm_error(ImgStatus.ErrUnknownFormat)); }
+    PnmHead:p = PnmHead{ status: ImgStatus.Ok, kind: kind, w: 0i64, h: 0i64, depth: 1i64, maxval: 1i64, data: 0i64 };
+    if (kind == 7i64) {
+        p = raw pam_head(src);
+        if (p.status != ImgStatus.Ok) { pass p; }
+    } else {
+        Cursor:c = raw cursor_at(2i64);
+        if ((!(raw is_space(src[2i64]))) && (src[2i64] != 35u8)) { pass (raw pnm_error(ImgStatus.ErrUnknownFormat)); }
+        p.w = raw next_number(@c, src, 11i64);
+        p.h = raw next_number(@c, src, 11i64);
+        if ((kind != 1i64) && (kind != 4i64)) { p.maxval = raw next_number(@c, src, 11i64); }
+        if ((kind == 3i64) || (kind == 6i64)) { p.depth = 3i64; }
+        if (c.short) { pass (raw pnm_error(ImgStatus.ErrTruncatedHeader)); }
+        if ((p.w < 0i64) || (p.h < 0i64) || (p.maxval < 0i64) || (!(raw is_space(src[c.pos])))) { pass (raw pnm_error(ImgStatus.ErrInvalidHeader)); }
+        p.data = c.pos + 1i64;          // one byte of white space, then the pixels
+    }
+    if (p.depth > 4i64) { pass (raw pnm_error(ImgStatus.ErrUnsupportedFormat)); }
+    if ((p.maxval < 1i64) || (p.maxval > 65535i64)) { pass (raw pnm_error(ImgStatus.ErrInvalidHeader)); }
+    if ((p.w < 1i64) || (p.h < 1i64) || (p.w > MAX_SIDE) || (p.h > MAX_SIDE)) { pass (raw pnm_error(ImgStatus.ErrInvalidDimensions)); }
+    pass p;
+};
+
+pub func:netpbm_head = ImageHead(fixed uint8[]:src) never fails {
+    PnmHead:p = raw pnm_head(src);
+    if (p.status != ImgStatus.Ok) { pass (raw bad_head(p.status, ImgFormat.Netpbm)); }
+    int64:bits = is (p.maxval == 1i64) : 1i64 : (is (p.maxval < 256i64) : 8i64 : 16i64);
+    pass (raw head_of(ImgStatus.Ok, ImgFormat.Netpbm, p.w, p.h, bits, p.depth, (p.depth & 1i64) == 0i64));
+};
+
+// Spreads the samples of a pixel over RGBA: grey, grey and alpha, RGB, or all four.
+func:spread = NIL(uint8[]:row, int64:x, int64[4]:v, int64:depth, bool:wide) never fails {
+    int64[4]:c = v;
+    if (depth <= 2i64) { c = [v[0i64], v[0i64], v[0i64], is (depth == 2i64) : v[1i64] : 65535i64]; }
+    else if (depth == 3i64) { c[3i64] = 65535i64; }
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        if (wide) { drop store_u16(row, x * 8i64 + i * 2i64, c[i] =>! uint32); } else { row[x * 4i64 + i] = c[i] =>! uint8; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:netpbm_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
+    PnmHead:p = raw pnm_head(src);
+    if (p.status != ImgStatus.Ok) { pass p.status; }
+    bool:plain = (p.kind <= 3i64);                      // numbers in ASCII
+    bool:wide = (p.maxval > 255i64);                    // two bytes a sample, and never put into one: CVE-2021-42716
+    int64:samples = k.w * p.depth;
+    int64:stored = is (p.kind == 4i64) : ((k.w + 7i64) >> 3i64) : (samples * (is (wide) : 2i64 : 1i64));
+    int64:row_bytes = k.w * (is (wide) : 8i64 : 4i64);
+    if ((!plain) && (stored * k.h > src.len - p.data)) { pass ImgStatus.ErrTruncatedData; }
+    if (!(raw charge(b, k.w * 8i64))) { pass ImgStatus.ErrQuotaExceeded; }
+    buffer:row = buffer_new(k.w * 8i64);
+    Cursor:c = raw cursor_at(p.data);
+    int64:top = is (wide) : 65535i64 : 255i64;
+    ImgStatus:status = ImgStatus.Ok;
+    int64:y = 0i64;
+    while ((y < k.h) && (status == ImgStatus.Ok)) decreases (k.h - y) {
+        if (!(raw spend(b, samples))) { status = ImgStatus.ErrTickBudgetExceeded; break; }
+        int64:x = 0i64;
+        while ((x < k.w) && (status == ImgStatus.Ok)) decreases (k.w - x) {
+            int64[4]:v = [0i64, 0i64, 0i64, 0i64];
+            int64:i = 0i64;
+            while (i < p.depth) decreases (p.depth - i) {
+                int64:s = 0i64;
+                if (plain) {
+                    s = raw next_number(@c, src, is (p.kind == 1i64) : 1i64 : 11i64);
+                } else if (p.kind == 4i64) {
+                    s = ((src[c.pos + (x >> 3i64)] => int64) >> (7i64 - (x & 7i64))) & 1i64;
+                } else if (wide) {
+                    int64:at = c.pos + (x * p.depth + i) * 2i64;
+                    s = (src[at] => int64) * 256i64 + (src[at + 1i64] => int64);
+                } else {
+                    s = src[c.pos + x * p.depth + i] => int64;
+                }
+                if (s < 0i64) { status = is (c.short) : ImgStatus.ErrTruncatedData : ImgStatus.ErrCorruptData; break; }
+                if (s > p.maxval) { status = ImgStatus.ErrCorruptData; break; }
+                if ((p.kind == 1i64) || (p.kind == 4i64)) { s = 1i64 - s; }         // a set bit is black
+                v[i] = (s * top + (p.maxval >> 1i64)) / p.maxval;
+                i = i + 1i64;
+            }
+            drop spread(row[0i64...row_bytes], x, v, p.depth, wide);
+            x = x + 1i64;
+        }
+        if (status == ImgStatus.Ok) {
+            if (!plain) { c.pos = c.pos + stored; }
+            if (wide) { drop sink_row16(k, y, row[0i64...row_bytes]); } else { drop sink_row8(k, y, row[0i64...row_bytes]); }
+        }
+        y = y + 1i64;
+    }
+    drop refund(b, k.w * 8i64);
+    pass status;
+};
+
+pub fixed int64:NETPBM_HEAD_MAX = 128i64;
+pub func:netpbm_bound = int64(int64:w, int64:h, PixelFormat:f) pure never fails { pass (NETPBM_HEAD_MAX + w * h * (raw bytes_per_pixel(f))); };
+
+func:put_text = int64(uint8[]:dst, int64:at, string:text) never fails {
+    int64:n = string_byte_length(text);
+    drop copy_bytes(dst, at, string_bytes(text), 0i64, n);
+    pass (at + n);
+};
+
+func:put_number = int64(uint8[]:dst, int64:at, int64:v) never fails {
+    int64:place = 1i64;
+    while (v / place >= 10i64) decreases (v / place) { place = place * 10i64; }
+    int64:to = at;
+    while (place > 0i64) decreases place {
+        dst[to] = (48i64 + (v / place) % 10i64) =>! uint8;
+        to = to + 1i64;
+        place = place / 10i64;
+    }
+    pass to;
+};
+
+// PGM for R8Unorm, PPM for Rgb8Srgb, and PAM for all formats with alpha. RgbaQ16Linear becomes 16 bits.
+pub func:netpbm_encode = EncodeResult(ImageSurface:info, fixed uint8[]:px, uint8[]:dst) never fails {
+    int64:w = info.width => int64;
+    int64:h = info.height => int64;
+    if (dst.len < (raw netpbm_bound(w, h, info.format))) { pass EncodeResult{ status: ImgStatus.ErrOutputTooSmall, bytes_written: 0i64 }; }
+    bool:grey = (info.format == PixelFormat.R8Unorm) || (info.format == PixelFormat.Rg8Unorm);
+    bool:wide = (info.format == PixelFormat.Rgba16Unorm) || (info.format == PixelFormat.RgbaQ16Linear);
+    bool:alpha = (info.format != PixelFormat.R8Unorm) && (info.format != PixelFormat.Rgb8Srgb);
+    int64:at = raw put_text(dst, 0i64, is (alpha) : "P7\nWIDTH " : (is (grey) : "P5\n" : "P6\n"));
+    at = raw put_number(dst, at, w);
+    at = raw put_text(dst, at, is (alpha) : "\nHEIGHT " : " ");
+    at = raw put_number(dst, at, h);
+    if (alpha) {
+        at = raw put_text(dst, at, is (grey) : "\nDEPTH 2\nMAXVAL " : "\nDEPTH 4\nMAXVAL ");
+        at = raw put_text(dst, at, is (wide) : "65535\nTUPLTYPE " : "255\nTUPLTYPE ");
+        at = raw put_text(dst, at, is (grey) : "GRAYSCALE_ALPHA\nENDHDR\n" : "RGB_ALPHA\nENDHDR\n");
+    } else {
+        at = raw put_text(dst, at, "\n255\n");
+    }
+    int64:stride = info.stride_bytes => int64;
+    int64:used = w * (raw bytes_per_pixel(info.format));
+    buffer:row = buffer_new(w * 8i64);
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        fixed uint8[]:line = px[(y * stride)...(y * stride + used)];
+        int64:n = used;
+        if (wide) {
+            n = w * 8i64;
+            if (info.format == PixelFormat.RgbaQ16Linear) { drop row_16_of_linear(row[0i64...n], line, w); }
+            else { drop copy_bytes(row[0i64...n], 0i64, line, 0i64, n); }
+            int64:i = 0i64;                 // the more significant byte goes first
+            while (i < n) decreases (n - i) {
+                dst[at + i] = row[i + 1i64];
+                dst[at + i + 1i64] = row[i];
+                i = i + 2i64;
+            }
+        } else if (grey || (!alpha)) {
+            drop copy_bytes(dst, at, line, 0i64, n);
+        } else {
+            drop row_to_rgba8(dst[at...(at + n)], line, w, info.format);
+        }
+        at = at + n;
+        y = y + 1i64;
+    }
+    pass EncodeResult{ status: ImgStatus.Ok, bytes_written: at };
+};
+
+// --- TGA -------------------------------------------------------------------
+
+#[derive(Copy)]
+struct:TgaHead = {
+    ImgStatus:status;
+    int64:w; int64:h;
+    int64:kind;                     // 1 palette, 2 colour, 3 grey
+    bool:rle;
+    int64:bits;                     // of a pixel, or of an index
+    int64:palette;                  // where it is, its first index, its length, and the bits of an entry
+    int64:first; int64:count; int64:entry_bits;
+    bool:has_alpha;
+    bool:from_top; bool:from_right;
+    int64:data;
+};
+
+func:tga_error = TgaHead(ImgStatus:s) pure never fails {
+    pass TgaHead{ status: s, w: 0i64, h: 0i64, kind: 0i64, rle: false, bits: 0i64, palette: 0i64, first: 0i64, count: 0i64, entry_bits: 0i64,
+                  has_alpha: false, from_top: false, from_right: false, data: 0i64 };
+};
+
+func:tga_parse = TgaHead(fixed uint8[]:src) never fails {
+    Cursor:c = raw cursor_at(0i64);
+    TgaHead:t = raw tga_error(ImgStatus.Ok);
+    int64:id_length = raw u8(@c, src);
+    int64:has_palette = raw u8(@c, src);
+    int64:kind = raw u8(@c, src);
+    t.first = raw le16(@c, src);
+    t.count = raw le16(@c, src);
+    t.entry_bits = raw u8(@c, src);
+    discard(raw le32(@c, src));             // where on the screen it was
+    t.w = raw le16(@c, src);
+    t.h = raw le16(@c, src);
+    t.bits = raw u8(@c, src);
+    int64:flags = raw u8(@c, src);
+    if (c.short) { pass (raw tga_error(ImgStatus.ErrTruncatedHeader)); }
+    t.kind = kind & 7i64;
+    t.rle = (kind & 8i64) != 0i64;
+    if (((kind & 240i64) != 0i64) || (t.kind < 1i64) || (t.kind > 3i64) || (has_palette > 1i64)) { pass (raw tga_error(ImgStatus.ErrInvalidHeader)); }
+    if ((flags & 192i64) != 0i64) { pass (raw tga_error(ImgStatus.ErrUnsupportedFormat)); }         // interleaved rows
+    int64:attributes = flags & 15i64;
+    t.from_right = (flags & 16i64) != 0i64;
+    t.from_top = (flags & 32i64) != 0i64;
+    int64:deep = t.bits;
+    if (t.kind == 1i64) {
+        if ((t.bits != 8i64) || (has_palette != 1i64)) { pass (raw tga_error(ImgStatus.ErrInvalidHeader)); }
+        deep = t.entry_bits;
+    }
+    bool:known = (deep == 15i64) || (deep == 16i64) || (deep == 24i64) || (deep == 32i64);
+    if (t.kind == 3i64) { known = (deep == 8i64) || (deep == 16i64); }
+    if (!known) { pass (raw tga_error(ImgStatus.ErrInvalidHeader)); }
+    // Alpha is there when the header counts its bits. Of a palette the entries say it.
+    t.has_alpha = is (t.kind == 1i64) : (deep == 32i64) : (is (t.kind == 3i64) : (deep == 16i64) : ((attributes > 0i64) && (deep != 24i64) && (deep != 15i64)));
+    if ((t.w == 0i64) || (t.h == 0i64)) { pass (raw tga_error(ImgStatus.ErrInvalidDimensions)); }
+    t.palette = c.pos + id_length;
+    t.data = t.palette + (is (has_palette == 1i64) : (t.count * ((t.entry_bits + 7i64) >> 3i64)) : 0i64);
+    if (t.data > src.len) { pass (raw tga_error(ImgStatus.ErrTruncatedHeader)); }
+    pass t;
+};
+
+// TGA has no mark by which it can be told from other bytes. Only a caller who knows better should ask.
+pub func:tga_head = ImageHead(fixed uint8[]:src) never fails {
+    TgaHead:t = raw tga_parse(src);
+    if (t.status != ImgStatus.Ok) { pass (raw bad_head(t.status, ImgFormat.Tga)); }
+    int64:colors = is (t.kind == 3i64) : 1i64 : 3i64;
+    int64:deep = is (t.kind == 1i64) : t.entry_bits : t.bits;
+    pass (raw head_of(ImgStatus.Ok, ImgFormat.Tga, t.w, t.h, is ((t.kind != 3i64) && (deep < 24i64)) : 5i64 : 8i64,
+                      colors + (is (t.has_alpha) : 1i64 : 0i64), t.has_alpha));
+};
+
+func:wide5 = uint32(uint32:v) pure never fails { pass (((v & 31u32) << 3u32) | ((v & 31u32) >> 2u32)); };
+
+// A pixel or palette entry of `bits` bits as an RGBA word.
+func:tga_color = uint32(fixed uint8[]:src, int64:at, int64:bits, bool:grey, bool:has_alpha) never fails {
+    uint32:low = src[at] => uint32;
+    if (bits == 8i64) { pass (low *% 65793u32 | 4278190080u32); }
+    uint32:v = low | ((src[at + 1i64] => uint32) << 8u32);
+    if (grey) { pass ((low *% 65793u32) | ((v >> 8u32) << 24u32)); }
+    if (bits <= 16i64) {
+        uint32:a = is ((!has_alpha) || ((v & 32768u32) != 0u32)) : 4278190080u32 : 0u32;
+        pass ((raw wide5(v >> 10u32)) | ((raw wide5(v >> 5u32)) << 8u32) | ((raw wide5(v)) << 16u32) | a);
+    }
+    uint32:a = is (has_alpha && (bits == 32i64)) : ((src[at + (is (bits == 32i64) : 3i64 : 2i64)] => uint32) << 24u32) : 4278190080u32;
+    pass ((src[at + 2i64] => uint32) | (v & 65280u32) | (low << 16u32) | a);
+};
+
+pub func:tga_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
+    TgaHead:t = raw tga_parse(src);
+    if (t.status != ImgStatus.Ok) { pass t.status; }
+    int64:row_bytes = k.w * 4i64;
+    if (!(raw charge(b, row_bytes))) { pass ImgStatus.ErrQuotaExceeded; }
+    buffer:row = buffer_new(row_bytes);
+    int64:size = (t.bits + 7i64) >> 3i64;
+    int64:entry = (t.entry_bits + 7i64) >> 3i64;
+    int64:at = t.data;
+    int64:left = 0i64;                      // pixels of the packet at hand
+    bool:same = false;                      // all of them are `p`
+    uint32:p = 0u32;
+    ImgStatus:status = ImgStatus.Ok;
+    int64:total = k.w * k.h;
+    int64:n = 0i64;
+    while (n < total) decreases (total - n) {
+        int64:x = n % k.w;
+        if (x == 0i64) { if (!(raw spend(b, k.w))) { status = ImgStatus.ErrTickBudgetExceeded; break; } }
+        bool:fresh = true;
+        if (t.rle) {
+            if (left == 0i64) {
+                if (at >= src.len) { status = ImgStatus.ErrTruncatedData; break; }
+                left = ((src[at] & 127u8) => int64) + 1i64;
+                same = src[at] >= 128u8;
+                at = at + 1i64;
+                if (left > total - n) { status = ImgStatus.ErrCorruptData; break; }        // it would pass the end of the image
+            } else { fresh = !same; }
+            left = left - 1i64;
+        }
+        if (fresh) {
+            if (at > src.len - size) { status = ImgStatus.ErrTruncatedData; break; }
+            if (t.kind == 1i64) {
+                int64:i = (src[at] => int64) - t.first;
+                if ((i >= 0i64) && (i < t.count)) { p = raw tga_color(src, t.palette + i * entry, t.entry_bits, false, t.has_alpha); }
+                else { p = 4278190080u32; k.warnings = k.warnings | WARN_BAD_INDEX; }
+            } else {
+                p = raw tga_color(src, at, t.bits, t.kind == 3i64, t.has_alpha);
+            }
+            at = at + size;
+        }
+        drop store_le32(row[0i64...row_bytes], (is (t.from_right) : (k.w - 1i64 - x) : x) * 4i64, p);
+        n = n + 1i64;
+        if (x == k.w - 1i64) {
+            int64:y = n / k.w - 1i64;
+            drop sink_row8(k, is (t.from_top) : y : (k.h - 1i64 - y), row[0i64...row_bytes]);
+        }
+    }
+    drop refund(b, row_bytes);
+    pass status;
+};
+
+pub func:tga_bound = int64(int64:w, int64:h, PixelFormat:f) pure never fails {
+    pass (18i64 + h * (w * 4i64 + ((w + 127i64) >> 7i64)));
+};
+
+// From the top down. R8Unorm becomes grey, Rgb8Srgb 24 bits, and all else 32 bits with straight alpha.
+pub func:tga_encode = EncodeResult(ImageSurface:info, fixed uint8[]:px, bool:rle, uint8[]:dst) never fails {
+    int64:w = info.width => int64;
+    int64:h = info.height => int64;
+    if ((w > 65535i64) || (h > 65535i64)) { pass EncodeResult{ status: ImgStatus.ErrInvalidDimensions, bytes_written: 0i64 }; }
+    if (dst.len < (raw tga_bound(w, h, info.format))) { pass EncodeResult{ status: ImgStatus.ErrOutputTooSmall, bytes_written: 0i64 }; }
+    int64:size = is (info.format == PixelFormat.R8Unorm) : 1i64 : (is (info.format == PixelFormat.Rgb8Srgb) : 3i64 : 4i64);
+    int64:kind = (is (size == 1i64) : 3i64 : 2i64) + (is (rle) : 8i64 : 0i64);
+    uint8[18]:head = [0u8, 0u8, kind =>! uint8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, w =>! uint8, (w >> 8i64) =>! uint8,
+                      h =>! uint8, (h >> 8i64) =>! uint8, (size * 8i64) =>! uint8, is (size == 4i64) : 40u8 : 32u8];
+    drop copy_bytes(dst, 0i64, head[0i64...18i64], 0i64, 18i64);
+    int64:at = 18i64;
+    int64:stride = info.stride_bytes => int64;
+    int64:used = w * (raw bytes_per_pixel(info.format));
+    int64:row_bytes = w * 4i64;
+    buffer:row = buffer_new(row_bytes);
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        drop row_to_rgba8(row[0i64...row_bytes], px[(y * stride)...(y * stride + used)], w, info.format);
+        int64:x = 0i64;
+        while (x < w) decreases (w - x) {
+            // A packet is a run of two or more equal pixels, or what comes before the next such run.
+            int64:most = is (w - x < 128i64) : (w - x) : 128i64;
+            int64:n = 1i64;
+            uint32:p = raw load_le32(row[0i64...row_bytes], x * 4i64);
+            bool:same = false;
+            if (rle) {
+                while (n < most) decreases (most - n) {
+                    uint32:q = raw load_le32(row[0i64...row_bytes], (x + n) * 4i64);
+                    if (n == 1i64) { same = (q == p); }
+                    else if (same != (q == p)) { if (!same) { n = n - 1i64; } break; }
+                    p = q;
+                    n = n + 1i64;
+                }
+                dst[at] = ((n - 1i64) + (is (same) : 128i64 : 0i64)) =>! uint8;
+                at = at + 1i64;
+            } else { n = most; }
+            int64:i = 0i64;
+            int64:count = is (same) : 1i64 : n;
+            while (i < count) decreases (count - i) {
+                int64:from = (x + i) * 4i64;
+                if (size == 1i64) { dst[at] = row[from]; }
+                else {
+                    dst[at] = row[from + 2i64];
+                    dst[at + 1i64] = row[from + 1i64];
+                    dst[at + 2i64] = row[from];
+                    if (size == 4i64) { dst[at + 3i64] = row[from + 3i64]; }
+                }
+                at = at + size;
+                i = i + 1i64;
+            }
+            x = x + n;
+        }
+        y = y + 1i64;
+    }
+    pass EncodeResult{ status: ImgStatus.Ok, bytes_written: at };
+};

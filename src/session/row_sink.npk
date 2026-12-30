@@ -1,0 +1,227 @@
+mod:row_sink;
+
+// Where a codec puts its rows. It hands over straight RGBA of 8 or 16 bits, one row at a time and each row once.
+// The sink converts the colours, makes the image smaller, turns it upright and writes the caller's pixel format, so no
+// codec knows of these, and no second copy of the image is needed.
+pub use "./img_session.npk".*;
+use "./byte_cursor.npk".*;
+use "../color/premul_swizzle.npk".*;
+pub use "../color/cicp_ycbcr.npk".{ColorMove, ColorPlan, color_move};
+use "../color/cicp_ycbcr.npk".{move_row8, move_row16};
+
+pub struct:RowSink = {
+    sealed int64:w;             // of the rows that come
+    sealed int64:h;
+    uint32:warnings;            // WARN_..., for the codec to set
+    sealed ColorMove:color;
+    sealed int64:shift;         // of DecodeOptions.reduce_log2
+    sealed int64:turn;          // the Exif orientation that is undone here
+    sealed PixelFormat:format;
+    sealed int64:small_w;       // after the reduction
+    sealed int64:small_h;
+    sealed int64:out_w;         // and after the turn
+    sealed int64:out_h;
+    sealed int64:stride;
+    sealed int64:block;         // the row of blocks in `sums`, and how many rows it has
+    sealed int64:block_rows;
+    buffer:out;                 // the finished pixels: move it into session_add
+    buffer:narrow;              // a row of 16 bits in 8
+    buffer:line;                // a row in the caller's format, before it is turned
+    buffer:sums;                // the light of each block of the reduction, as RgbaQ16Linear
+};
+
+fixed int64:MAX_SHIFT = 3i64;
+
+func:small = int64(int64:n, int64:shift) pure never fails { pass ((n + (1i64 << shift) - 1i64) >> shift); };
+
+func:shift_of = int64(int64:reduce_log2) pure never fails {
+    pass (is (reduce_log2 < 0i64) : 0i64 : (is (reduce_log2 > MAX_SHIFT) : MAX_SHIFT : reduce_log2));
+};
+
+// The bytes that sink_open allocates for rows of w x h pixels, a size that check_dims has seen. Charge them first.
+pub func:sink_cost = int64(int64:w, int64:h, PixelFormat:format, int64:reduce_log2, int64:turn) never fails {
+    int64:shift = raw shift_of(reduce_log2);
+    int64:sw = raw small(w, shift);
+    int64:sh = raw small(h, shift);
+    int64:pixels = is (turn >= 5i64) : ((raw stride_of(sh, format)) * sw) : ((raw stride_of(sw, format)) * sh);
+    pass (pixels + w * 4i64 + sw * (16i64 + (raw bytes_per_pixel(format))));
+};
+
+// `turn` is the Exif orientation to undo, or 1 to leave the image as it is.
+pub func:sink_open = RowSink(int64:w, int64:h, PixelFormat:format, int64:reduce_log2, int64:turn, ColorMove:color) never fails {
+    int64:shift = raw shift_of(reduce_log2);
+    int64:t = is ((turn < 1i64) || (turn > 8i64)) : 1i64 : turn;
+    int64:sw = raw small(w, shift);
+    int64:sh = raw small(h, shift);
+    int64:ow = is (t >= 5i64) : sh : sw;
+    int64:oh = is (t >= 5i64) : sw : sh;
+    int64:stride = raw stride_of(ow, format);
+    pass RowSink{
+        w: w, h: h, warnings: 0u32, color: color, shift: shift, turn: t, format: format, small_w: sw, small_h: sh, out_w: ow, out_h: oh,
+        stride: stride, block: -1i64, block_rows: 0i64, out: buffer_new(stride * oh), narrow: buffer_new(w * 4i64),
+        line: buffer_new(sw * (raw bytes_per_pixel(format))), sums: buffer_new(is (shift > 0i64) : (sw * 16i64) : 0i64) };
+};
+
+// Where the first pixel of row y of the reduced image goes, and how far the next one is from it.
+#[derive(Copy)]
+struct:Route = { int64:at; int64:step; };
+
+func:route_of = Route(RowSink->:k, int64:y) never fails {
+    int64:bpp = raw bytes_per_pixel(k.format);
+    int64:right = (k.small_w - 1i64) * bpp;
+    int64:low = k.small_h - 1i64 - y;
+    pick (k.turn) {
+        (2i64) { pass Route{ at: y * k.stride + right, step: 0i64 - bpp }; },
+        (3i64) { pass Route{ at: low * k.stride + right, step: 0i64 - bpp }; },
+        (4i64) { pass Route{ at: low * k.stride, step: bpp }; },
+        (5i64) { pass Route{ at: y * bpp, step: k.stride }; },
+        (6i64) { pass Route{ at: low * bpp, step: k.stride }; },
+        (7i64) { pass Route{ at: low * bpp + (k.small_w - 1i64) * k.stride, step: 0i64 - k.stride }; },
+        (8i64) { pass Route{ at: y * bpp + (k.small_w - 1i64) * k.stride, step: 0i64 - k.stride }; },
+        (*)    { pass Route{ at: y * k.stride, step: bpp }; }
+    }
+};
+
+// k.line is row y of the reduced image. Every pixel of it goes to its own place.
+func:turn_line = NIL(RowSink->:k, int64:y) never fails {
+    int64:bpp = raw bytes_per_pixel(k.format);
+    Route:p = raw route_of(k, y);
+    int64:x = 0i64;
+    while (x < k.small_w) decreases (k.small_w - x) {
+        int64:to = p.at + x * p.step;
+        if (bpp == 4i64) {
+            uint32:v = raw load_le32(k.line[0i64...k.line.len], x * 4i64);
+            drop store_le32(k.out[0i64...k.out.len], to, v);
+        } else {
+            int64:i = 0i64;
+            while (i < bpp) decreases (bpp - i) { k.out[to + i] = k.line[x * bpp + i]; i = i + 1i64; }
+        }
+        x = x + 1i64;
+    }
+    pass NIL;
+};
+
+// Row y of the reduced image, straight RGBA of 8 bits.
+func:put8 = NIL(RowSink->:k, int64:y, fixed uint8[]:rgba) never fails {
+    int64:n = k.small_w * (raw bytes_per_pixel(k.format));
+    if ((k.turn == 1i64) || (k.turn == 4i64)) {
+        int64:at = (raw route_of(k, y)).at;
+        drop row_from_rgba8(k.out[at...(at + n)], rgba, k.small_w, k.format);
+        pass NIL;
+    }
+    drop row_from_rgba8(k.line[0i64...n], rgba, k.small_w, k.format);
+    drop turn_line(k, y);
+    pass NIL;
+};
+
+// Adds one source row, already in linear light, to the blocks it belongs to. x2^shift pixels share one.
+func:add_light = NIL(RowSink->:k, int64:x, simd<int32, 4>:v) never fails {
+    int64:at = (x >> k.shift) * 16i64;
+    simd<int32, 4>:sum = raw load_q16(k.sums[0i64...k.sums.len], at);
+    drop store_q16(k.sums[0i64...k.sums.len], at, sum +% v);
+    pass NIL;
+};
+
+// Divides a finished row of blocks by their pixels and hands it on.
+func:close_block = NIL(RowSink->:k) never fails {
+    int64:cell = 1i64 << k.shift;
+    int64:x = 0i64;
+    while (x < k.small_w) decreases (k.small_w - x) {
+        int64:rest = k.w - x * cell;
+        int64:n = (is (rest < cell) : rest : cell) * k.block_rows;
+        simd<int32, 4>:sum = raw load_q16(k.sums[0i64...k.sums.len], x * 16i64);
+        int64[4]:c = [sum[0i64] => int64, sum[1i64] => int64, sum[2i64] => int64, sum[3i64] => int64];
+        int64:i = 0i64;
+        while (i < 4i64) decreases (4i64 - i) {
+            c[i] = is (n > 0i64) : ((c[i] + (n >> 1i64)) / n) : 0i64;
+            i = i + 1i64;
+        }
+        simd<int32, 4>:mean = simd(c[0i64] =>! int32, c[1i64] =>! int32, c[2i64] =>! int32, c[3i64] =>! int32);
+        drop store_q16(k.sums[0i64...k.sums.len], x * 16i64, mean);
+        x = x + 1i64;
+    }
+    int64:y = k.block;
+    int64:m = k.small_w;
+    int64:bytes = m * (raw bytes_per_pixel(k.format));
+    if (k.format == PixelFormat.RgbaQ16Linear) {
+        drop copy_bytes(k.line[0i64...bytes], 0i64, k.sums[0i64...bytes], 0i64, bytes);
+        drop turn_line(k, y);
+    } else if (k.format == PixelFormat.Rgba16Unorm) {
+        drop row_16_of_linear(k.line[0i64...bytes], k.sums[0i64...(m * 16i64)], m);
+        drop turn_line(k, y);
+    } else {
+        // `narrow` is at least as long as the reduced row
+        drop row_to_rgba8(k.narrow[0i64...(m * 4i64)], k.sums[0i64...(m * 16i64)], m, PixelFormat.RgbaQ16Linear);
+        drop row_from_rgba8(k.line[0i64...bytes], k.narrow[0i64...(m * 4i64)], m, k.format);
+        drop turn_line(k, y);
+    }
+    drop fill_bytes(k.sums[0i64...k.sums.len], 0u8);
+    k.block_rows = 0i64;
+    pass NIL;
+};
+
+// Rows of one block come one after the other, from above or from below.
+func:open_block = NIL(RowSink->:k, int64:y) never fails {
+    int64:block = y >> k.shift;
+    if ((block != k.block) && (k.block_rows > 0i64)) { drop close_block(k); }
+    k.block = block;
+    k.block_rows = k.block_rows + 1i64;
+    pass NIL;
+};
+
+func:block_done = bool(RowSink->:k) never fails {
+    int64:cell = 1i64 << k.shift;
+    int64:rest = k.h - k.block * cell;
+    pass (k.block_rows >= (is (rest < cell) : rest : cell));
+};
+
+// Row y, w pixels of straight RGBA. The sink may change them.
+pub func:sink_row8 = NIL(RowSink->:k, int64:y, uint8[]:rgba) never fails {
+    if ((y < 0i64) || (y >= k.h)) { pass NIL; }
+    if (k.color.plan == ColorPlan.Convert) { drop move_row8(rgba, k.w, k.color); }
+    if (k.shift == 0i64) { drop put8(k, y, rgba); pass NIL; }
+    drop open_block(k, y);
+    int64:x = 0i64;
+    while (x < k.w) decreases (k.w - x) {
+        drop add_light(k, x, raw light_of_rgba8(raw load_le32(rgba, x * 4i64)));
+        x = x + 1i64;
+    }
+    if (raw block_done(k)) { drop close_block(k); }
+    pass NIL;
+};
+
+// The same with 8 bytes a pixel, for files that have 16 bits a sample.
+pub func:sink_row16 = NIL(RowSink->:k, int64:y, uint8[]:rgba) never fails {
+    if ((y < 0i64) || (y >= k.h)) { pass NIL; }
+    if (k.color.plan == ColorPlan.Convert) { drop move_row16(rgba, k.w, k.color); }
+    if (k.shift == 0i64) {
+        bool:wide = (k.format == PixelFormat.Rgba16Unorm) || (k.format == PixelFormat.RgbaQ16Linear);
+        if (!wide) {
+            int64:n = k.w * 4i64;
+            drop row_to_rgba8(k.narrow[0i64...n], rgba, k.w, PixelFormat.Rgba16Unorm);
+            int64:m = k.small_w * (raw bytes_per_pixel(k.format));
+            drop row_from_rgba8(k.line[0i64...m], k.narrow[0i64...n], k.w, k.format);
+        } else if (k.format == PixelFormat.Rgba16Unorm) {
+            drop copy_bytes(k.line[0i64...(k.w * 8i64)], 0i64, rgba, 0i64, k.w * 8i64);
+        } else {
+            drop row_linear_of_16(k.line[0i64...(k.w * 16i64)], rgba, k.w);
+        }
+        drop turn_line(k, y);
+        pass NIL;
+    }
+    drop open_block(k, y);
+    int64:x = 0i64;
+    while (x < k.w) decreases (k.w - x) {
+        drop add_light(k, x, raw light_of_rgba16(rgba, x * 8i64));
+        x = x + 1i64;
+    }
+    if (raw block_done(k)) { drop close_block(k); }
+    pass NIL;
+};
+
+// The descriptor of what was written, without an id. `turned` says what the image still needs.
+pub func:sink_surface = ImageSurface(RowSink->:k, CicpTag:cicp, uint8:color_flags, uint8:orientation) never fails {
+    pass ImageSurface{ id: NO_IMAGE, width: k.out_w =>! int32, height: k.out_h =>! int32, stride_bytes: k.stride =>! int32, format: k.format,
+                       cicp: cicp, exif_orientation: orientation, color_flags: color_flags, hotspot_x: 0i16, hotspot_y: 0i16,
+                       byte_len: k.stride * k.out_h };
+};
