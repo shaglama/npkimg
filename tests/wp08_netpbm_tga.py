@@ -97,7 +97,7 @@ def tga(kind: int, bits: int, attributes: int, flags: int, w: int, h: int, store
 def five(v: np.ndarray, attribute: bool) -> np.ndarray:
     c = np.stack([v >> 10 & 31, v >> 5 & 31, v & 31], -1)
     alpha = np.where(v >> 15, 255, 0) if attribute else np.full(v.shape, 255)
-    return np.concatenate([c << 3 | c >> 2, alpha[..., None]], -1)
+    return np.concatenate([(c * 255 + 15) // 31, alpha[..., None]], -1)
 
 
 files, wants = [], []

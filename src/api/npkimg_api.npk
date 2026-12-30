@@ -6,6 +6,7 @@ pub use "../session/img_session.npk".*;
 use "../session/byte_cursor.npk".*;
 use "../session/row_sink.npk".*;
 use "../color/premul_swizzle.npk".*;
+use "../codecs/bmp_ico_cur.npk".*;
 use "../codecs/netpbm_tga.npk".*;
 use "../codecs/qoi.npk".*;
 
@@ -14,6 +15,7 @@ func:codec_head = ImageHead(ImgFormat:f, fixed uint8[]:src) never fails {
         (ImgFormat.Netpbm) { pass (raw netpbm_head(src)); },
         (ImgFormat.Tga)    { pass (raw tga_head(src)); },
         (ImgFormat.Qoi)    { pass (raw qoi_head(src)); },
+        (ImgFormat.Bmp)    { pass (raw bmp_head(src)); },
         (*)                { pass (raw bad_head(ImgStatus.ErrUnsupportedFormat, f)); }
     }
 };
@@ -23,6 +25,7 @@ func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, RowSink->:k, Budge
         (ImgFormat.Netpbm) { pass (raw netpbm_decode(src, k, b)); },
         (ImgFormat.Tga)    { pass (raw tga_decode(src, k, b)); },
         (ImgFormat.Qoi)    { pass (raw qoi_decode(src, k, b)); },
+        (ImgFormat.Bmp)    { pass (raw bmp_decode(src, k, b)); },
         (*)                { pass ImgStatus.ErrUnsupportedFormat; }
     }
 };

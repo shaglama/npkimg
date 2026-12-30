@@ -53,6 +53,7 @@ step "WP-03 npkcompress through one file (AT-IMG-04, AT-IMG-23)" python3 -B test
 step "WP-04 to WP-06 sRGB tables, pixel rows, primaries, JPEG colours (AT-IMG-05)" python3 -B tests/wp04_color.py
 step "WP-08 Netpbm and TGA (AT-IMG-06)" python3 -B tests/wp08_netpbm_tga.py
 step "WP-09 QOI (AT-IMG-07)" python3 -B tests/wp09_qoi.py
+step "WP-10 BMP (AT-IMG-08)" python3 -B tests/wp10_bmp.py
 if (( has_nikos )); then
     step "proofs: every codec with a file of any bytes" python3 -B tests/proofs.py
 fi

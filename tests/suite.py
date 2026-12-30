@@ -56,7 +56,8 @@ class Program:
         kept = builds / f"{sources_hash()}-{source.stem}"
         if not kept.is_dir():
             builds.mkdir(parents=True, exist_ok=True)
-            subprocess.run([SCRIPTS / "build.sh", "-o", self.folder / "program", source], check=True, stdout=subprocess.DEVNULL)
+            if subprocess.run([SCRIPTS / "build.sh", "-o", self.folder / "program", source], stdout=subprocess.DEVNULL).returncode:
+                sys.exit(f"{source.name} does not build")
             for old in builds.iterdir():
                 if time.time() - old.stat().st_mtime > 3600 and not old.name.startswith(sources_hash()):
                     shutil.rmtree(old, ignore_errors=True)

@@ -4,6 +4,7 @@ mod:proofs;
 // any bytes and any length up to ROOM. tests/proofs.py runs it on every function here whose name ends in _harness.
 use "../src/session/row_sink.npk".*;
 use "../src/session/byte_cursor.npk".*;
+use "../src/codecs/bmp_ico_cur.npk".*;
 use "../src/codecs/netpbm_tga.npk".*;
 use "../src/codecs/qoi.npk".*;
 use "./veil.npk".*;
@@ -101,6 +102,17 @@ pub func:qoi_harness = int32() never fails {
     pass 0i32;
 };
 
+pub func:bmp_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    Budget:b = raw budget();
+    RowSink:k = raw plain_sink(5i64, 3i64);
+    discard(raw bmp_head(src[0i64...n]));
+    ImgStatus:s = raw bmp_decode(src[0i64...n], @k, @b);
+    if (s == ImgStatus.ErrOutputTooSmall) { pass 1i32; }
+    pass 0i32;
+};
+
 func:surface = ImageSurface(PixelFormat:f) pure never fails {
     pass ImageSurface{ id: NO_IMAGE, width: 5i32, height: 3i32, stride_bytes: (raw stride_of(5i64, f)) =>! int32, format: f, cicp: CICP_SRGB,
                        exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: 3i64 * (raw stride_of(5i64, f)) };
@@ -122,7 +134,7 @@ pub func:encode_harness = int32() never fails {
 
 func:main = int32(cstring[]:argv) {
     int32:bad = (raw sink_turn_harness()) + (raw sink_turn_90_harness()) + (raw sink_wide_harness()) + (raw sink_reduce_harness()) + (raw netpbm_harness())
-              + (raw tga_harness()) + (raw qoi_harness()) + (raw encode_harness());
+              + (raw tga_harness()) + (raw qoi_harness()) + (raw encode_harness()) + (raw bmp_harness());
     exit bad;
 };
 
