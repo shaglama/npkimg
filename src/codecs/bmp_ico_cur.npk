@@ -3,6 +3,7 @@ mod:bmp_ico_cur;
 // Windows and OS/2 bitmaps, and the icons and cursors that are made of them.
 use "../session/row_sink.npk".*;
 use "../session/byte_cursor.npk".*;
+use "./png_apng.npk".{png_decode, png_head, png_icc};
 
 fixed int64:BI_RGB = 0i64;
 fixed int64:BI_RLE8 = 1i64;
@@ -223,8 +224,10 @@ func:unpack_rle = ImgStatus(fixed uint8[]:src, Dib:d, uint8[]:out, Budget->:b, u
     pass ImgStatus.ErrTruncatedData;
 };
 
-// All rows, from `pixels`, which begin at `from`.
-func:dib_rows = ImgStatus(fixed uint8[]:src, Dib:d, fixed uint8[]:pixels, int64:from, RowSink->:k, Budget->:b) never fails {
+func:mask_stride = int64(int64:w) pure never fails { pass (((w + 31i64) >> 5i64) << 2i64); };
+
+// All rows, from `pixels`, which begin at `from`. `mask` is where an icon has a bit for each pixel that is to be transparent, or -1.
+func:dib_rows = ImgStatus(fixed uint8[]:src, Dib:d, fixed uint8[]:pixels, int64:from, int64:mask, RowSink->:k, Budget->:b) never fails {
     int64:row_bytes = k.w * 4i64;
     if (!(raw charge(b, row_bytes))) { pass ImgStatus.ErrQuotaExceeded; }
     buffer:row = buffer_new(row_bytes);
@@ -233,6 +236,14 @@ func:dib_rows = ImgStatus(fixed uint8[]:src, Dib:d, fixed uint8[]:pixels, int64:
     while (i < d.h) decreases (d.h - i) {
         if (!(raw spend(b, d.w))) { pass ImgStatus.ErrTickBudgetExceeded; }
         drop dib_row(src, d, from + i * d.stride, pixels, row[0i64...row_bytes], @warnings);
+        if (mask >= 0i64) {
+            int64:at = mask + i * (raw mask_stride(d.w));
+            int64:x = 0i64;
+            while (x < d.w) decreases (d.w - x) {
+                if (((src[at + (x >> 3i64)] >> ((7i64 - (x & 7i64)) =>! uint8)) & 1u8) != 0u8) { row[x * 4i64 + 3i64] = 0u8; }
+                x = x + 1i64;
+            }
+        }
         drop sink_row8(k, is (d.from_top) : i : (d.h - 1i64 - i), row[0i64...row_bytes]);
         i = i + 1i64;
     }
@@ -253,16 +264,178 @@ func:dib_decode = ImgStatus(fixed uint8[]:src, Dib:d, RowSink->:k, Budget->:b) n
         if (s != ImgStatus.Ok) { pass s; }
         d.bits = 8i64;
         d.stride = d.w;
-        s = raw dib_rows(src, d, indices[0i64...cells], 0i64, k, b);
+        s = raw dib_rows(src, d, indices[0i64...cells], 0i64, -1i64, k, b);
         drop refund(b, cells);
         pass s;
     }
     if (d.stride * d.h > src.len - d.data) { pass ImgStatus.ErrTruncatedData; }
-    pass (raw dib_rows(src, d, src, d.data, k, b));
+    pass (raw dib_rows(src, d, src, d.data, -1i64, k, b));
 };
 
 pub func:bmp_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
     Dib:d = raw bmp_dib(src);
     if (d.status != ImgStatus.Ok) { pass d.status; }
     pass (raw dib_decode(src, d, k, b));
+};
+
+// --- Icons and cursors -----------------------------------------------------
+
+fixed int64:MAX_ENTRIES = 256i64;
+fixed int64:DIR_HEAD = 6i64;
+fixed int64:DIR_ENTRY = 16i64;
+
+// One of the images in the file.
+#[derive(Copy)]
+struct:IconEntry = {
+    ImgStatus:status;
+    int64:w; int64:h;
+    int64:bits;                 // of a pixel
+    int64:x_hot; int64:y_hot;   // of a cursor
+    int64:at; int64:len;        // where its data is
+    bool:is_png;
+};
+
+func:entry_error = IconEntry(ImgStatus:s) pure never fails {
+    pass IconEntry{ status: s, w: 0i64, h: 0i64, bits: 0i64, x_hot: 0i64, y_hot: 0i64, at: 0i64, len: 0i64, is_png: false };
+};
+
+// The bitmap of an entry. Its height counts the mask as well, but some programs forget that.
+func:icon_dib = Dib(fixed uint8[]:data, int64:listed_h) never fails {
+    Dib:d = raw dib_parse(data, 0i64, -1i64);
+    if (d.status != ImgStatus.Ok) { pass d; }
+    if (d.h != listed_h) { d.h = d.h >> 1i64; }
+    if ((d.h == 0i64) || (d.packing == BI_RLE8) || (d.packing == BI_RLE4)) { pass (raw dib_error(ImgStatus.ErrInvalidHeader)); }
+    pass d;
+};
+
+func:listed_height = int64(fixed uint8[]:src, int64:i) never fails {
+    int64:v = src[DIR_HEAD + i * DIR_ENTRY + 1i64] => int64;
+    pass (is (v == 0i64) : 256i64 : v);
+};
+
+// Entry i. Its own header knows its size better than the directory, which has only a byte for it. Without that header, as in the
+// first bytes of a file, the directory has to do.
+func:icon_entry = IconEntry(fixed uint8[]:src, int64:i, bool:cursor) never fails {
+    Cursor:c = raw cursor_at(DIR_HEAD + i * DIR_ENTRY);
+    IconEntry:e = raw entry_error(ImgStatus.Ok);
+    e.w = raw u8(@c, src);
+    e.h = raw u8(@c, src);
+    discard(raw le16(@c, src));
+    int64:a = raw le16(@c, src);
+    int64:b = raw le16(@c, src);
+    e.len = raw le32(@c, src);
+    e.at = raw le32(@c, src);
+    if (c.short) { pass (raw entry_error(ImgStatus.ErrTruncatedHeader)); }
+    if (cursor) { e.x_hot = a; e.y_hot = b; } else { e.bits = b; }
+    if (e.w == 0i64) { e.w = 256i64; }
+    if (e.h == 0i64) { e.h = 256i64; }
+    if ((e.at < DIR_HEAD) || (e.len < 12i64)) { pass (raw entry_error(ImgStatus.ErrInvalidHeader)); }
+    if (e.at >= src.len) { pass e; }
+    int64:stop = is (e.len > src.len - e.at) : src.len : (e.at + e.len);
+    if (raw starts_with(src[e.at...stop], 1i64, "PNG")) {
+        ImageHead:p = raw png_head(src[e.at...stop]);
+        e.is_png = true;
+        e.status = p.info.status;
+        e.w = p.info.width => int64;
+        e.h = p.info.height => int64;
+        e.bits = (p.info.bit_depth => int64) * (p.info.channels => int64);
+    } else {
+        Dib:d = raw icon_dib(src[e.at...stop], e.h);
+        e.status = d.status;
+        e.w = d.w;
+        e.h = d.h;
+        e.bits = d.bits;
+    }
+    if ((e.status == ImgStatus.ErrTruncatedHeader) && (stop == src.len)) { e.status = ImgStatus.ErrTruncatedData; }
+    pass e;
+};
+
+// The smallest entry that is at least `target` pixels wide, or the largest one when none is or `target` is 0. Of equal ones that with
+// the most bits. Entries that can't be used don't count.
+func:pick_entry = IconEntry(fixed uint8[]:src, int64:target) never fails {
+    Cursor:c = raw cursor_at(0i64);
+    int64:zero = raw le16(@c, src);
+    int64:kind = raw le16(@c, src);
+    int64:count = raw le16(@c, src);
+    if (c.short) { pass (raw entry_error(ImgStatus.ErrTruncatedHeader)); }
+    if ((zero != 0i64) || (kind < 1i64) || (kind > 2i64) || (count == 0i64) || (count > MAX_ENTRIES)) { pass (raw entry_error(ImgStatus.ErrInvalidHeader)); }
+    IconEntry:best = raw entry_error(ImgStatus.Ok);
+    ImgStatus:problem = ImgStatus.ErrInvalidHeader;
+    bool:found = false;
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        IconEntry:e = raw icon_entry(src, i, kind == 2i64);
+        if (e.status == ImgStatus.ErrTruncatedHeader) { pass e; }
+        if (e.status == ImgStatus.Ok) {
+            bool:better = !found;
+            if (found) {
+                if (e.w == best.w) { better = e.bits > best.bits; }
+                else if (target <= 0i64) { better = e.w > best.w; }
+                else if (best.w < target) { better = e.w > best.w; }
+                else { better = (e.w >= target) && (e.w < best.w); }
+            }
+            if (better) { best = e; found = true; }
+        } else { problem = e.status; }
+        i = i + 1i64;
+    }
+    if (!found) { best.status = problem; }
+    pass best;
+};
+
+pub func:icon_head = ImageHead(fixed uint8[]:src, int64:target) never fails {
+    IconEntry:e = raw pick_entry(src, target);
+    ImgFormat:f = ImgFormat.Ico;
+    if (src.len > 2i64) { if (src[2i64] == 2u8) { f = ImgFormat.Cur; } }
+    if (e.status != ImgStatus.Ok) { pass (raw bad_head(e.status, f)); }
+    ImageHead:h = raw head_of(ImgStatus.Ok, f, e.w, e.h, 8i64, 4i64, true);
+    if (e.is_png) {
+        h = raw png_head(src[e.at...(is (e.len > src.len - e.at) : src.len : (e.at + e.len))]);
+        h.info.format = f;
+        h.info.is_animated = false;
+        h.orientation = 1i64;
+    }
+    h.hot_x = e.x_hot;
+    h.hot_y = e.y_hot;
+    if ((e.x_hot >= e.w) || (e.y_hot >= e.h)) {
+        h.hot_x = 0i64;
+        h.hot_y = 0i64;
+        h.warnings = h.warnings | WARN_HOTSPOT_CLAMPED;
+    }
+    pass h;
+};
+
+func:any_alpha = bool(fixed uint8[]:data, Dib:d) never fails {
+    int64:n = d.w * d.h;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (data[d.data + i * 4i64 + 3i64] != 0u8) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+pub func:icon_decode = ImgStatus(fixed uint8[]:src, int64:target, RowSink->:k, Budget->:b) never fails {
+    IconEntry:e = raw pick_entry(src, target);
+    if (e.status != ImgStatus.Ok) { pass e.status; }
+    if ((e.at >= src.len) || (e.len > src.len - e.at)) { pass ImgStatus.ErrTruncatedData; }
+    fixed uint8[]:data = src[e.at...(e.at + e.len)];
+    if (e.is_png) { pass (raw png_decode(data, k, b)); }
+    Dib:d = raw icon_dib(data, e.h);
+    if (d.status != ImgStatus.Ok) { pass d.status; }
+    if ((k.w != d.w) || (k.h != d.h)) { pass ImgStatus.ErrInvalidArgument; }
+    int64:mask = d.data + d.stride * d.h;
+    if (mask > data.len) { pass ImgStatus.ErrTruncatedData; }
+    // Without a whole mask nothing is transparent. With alpha that says something the mask doesn't count.
+    if ((raw mask_stride(d.w)) * d.h > data.len - mask) { mask = -1i64; }
+    if ((d.bits == 32i64) && (d.packing == BI_RGB)) {
+        if (raw any_alpha(data, d)) { d.alpha = Field{ shift: 24i64, top: 255i64 }; mask = -1i64; }
+    } else if (d.alpha.top > 0i64) { mask = -1i64; }
+    pass (raw dib_rows(data, d, data, d.data, mask, k, b));
+};
+
+// The profile of an entry that is a PNG file.
+pub func:icon_icc = buffer(fixed uint8[]:src, int64:target, Budget->:b) never fails {
+    IconEntry:e = raw pick_entry(src, target);
+    if ((e.status != ImgStatus.Ok) || (!e.is_png) || (e.at >= src.len) || (e.len > src.len - e.at)) { pass buffer_new(0i64); }
+    pass (raw png_icc(src[e.at...(e.at + e.len)], b));
 };

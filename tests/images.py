@@ -18,11 +18,13 @@ class Image(NamedTuple):
     height: int
     warnings: int
     pixels: np.ndarray      # height x width x samples
+    hotspot: tuple[int, int]
 
 
 def image(answer: tuple, out: str) -> Image:
     status, w, h, warnings, px = answer
-    return Image(STATUS[status], w, h, warnings, np.frombuffer(px, KIND.get(out, np.uint8)).reshape(h, w, DEPTH[out]))
+    hot = warnings >> 32
+    return Image(STATUS[status], w, h, warnings & 0xFFFFFFFF, np.frombuffer(px, KIND.get(out, np.uint8)).reshape(h, w, DEPTH[out]), (hot & 0xFFFF, hot >> 16))
 
 
 def decode(name: str, files: list[bytes], out: str = "Rgba8Srgb", reduce: int = 0, upright: bool = True, quota: int = 0,

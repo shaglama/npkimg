@@ -54,6 +54,7 @@ step "WP-04 to WP-06 sRGB tables, pixel rows, primaries, JPEG colours (AT-IMG-05
 step "WP-08 Netpbm and TGA (AT-IMG-06)" python3 -B tests/wp08_netpbm_tga.py
 step "WP-09 QOI (AT-IMG-07)" python3 -B tests/wp09_qoi.py
 step "WP-10 BMP (AT-IMG-08)" python3 -B tests/wp10_bmp.py
+step "WP-11 ICO and CUR (AT-IMG-08)" python3 -B tests/wp11_icons.py
 step "WP-12 PNG filters and Adam7" python3 -B tests/wp12_png_filters.py
 step "WP-13 PNG, both ways (AT-IMG-09, AT-IMG-10)" python3 -B tests/wp13_png.py
 step "WP-14 animated PNG (AT-IMG-11)" python3 -B tests/wp14_apng.py

@@ -130,6 +130,8 @@ pub struct:ImageHead = {
     int64:orientation;              // 1 to 8, from the Exif data
     CicpTag:cicp;                   // what the file declares, or CICP_SRGB
     uint8:color_flags;              // COLOR_..., for a declaration that is not in cicp
+    int64:hot_x;                    // of a cursor
+    int64:hot_y;
     uint32:warnings;
 };
 
@@ -137,7 +139,7 @@ pub func:head_of = ImageHead(ImgStatus:status, ImgFormat:format, int64:w, int64:
     pass ImageHead{
         info: ImgHeaderInfo{ status: status, format: format, width: w =>! int32, height: h =>! int32, bit_depth: bits =>! uint8,
                              channels: channels =>! uint8, has_alpha: has_alpha, is_animated: false },
-        orientation: 1i64, cicp: CICP_SRGB, color_flags: 0u8, warnings: 0u32 };
+        orientation: 1i64, cicp: CICP_SRGB, color_flags: 0u8, hot_x: 0i64, hot_y: 0i64, warnings: 0u32 };
 };
 
 // A header that can't be used, with the format it seems to have.

@@ -3,7 +3,7 @@ mod:probe;
 // What a file is, from its first bytes, without allocating.
 use "../contracts/pixel_types.npk".*;
 use "../session/byte_cursor.npk".*;
-use "./bmp_ico_cur.npk".{bmp_head};
+use "./bmp_ico_cur.npk".{bmp_head, icon_head};
 use "./netpbm_tga.npk".{netpbm_head, tga_head};
 use "./png_apng.npk".{png_head};
 use "./qoi.npk".{qoi_head};
@@ -44,13 +44,15 @@ pub func:sniff_format = ImgFormat(fixed uint8[]:src) never fails {
     pass ImgFormat.Unknown;
 };
 
-// The header of a file of a known format.
-pub func:codec_head = ImageHead(ImgFormat:f, fixed uint8[]:src) never fails {
+// The header of a file of a known format. `target` is DecodeOptions.icon_target_px.
+pub func:codec_head = ImageHead(ImgFormat:f, fixed uint8[]:src, int64:target) never fails {
     pick (f) {
         (ImgFormat.Netpbm) { pass (raw netpbm_head(src)); },
         (ImgFormat.Tga)    { pass (raw tga_head(src)); },
         (ImgFormat.Qoi)    { pass (raw qoi_head(src)); },
         (ImgFormat.Bmp)    { pass (raw bmp_head(src)); },
+        (ImgFormat.Ico)    { pass (raw icon_head(src, target)); },
+        (ImgFormat.Cur)    { pass (raw icon_head(src, target)); },
         (ImgFormat.Png)    { pass (raw png_head(src)); },
         (*)                { pass (raw bad_head(ImgStatus.ErrUnsupportedFormat, f)); }
     }
@@ -62,5 +64,9 @@ pub func:probe_image = ImgHeaderInfo(fixed uint8[]:bytes) never fails {
     if (f == ImgFormat.Unknown) {
         pass (raw bad_head(is (bytes.len == 0i64) : ImgStatus.ErrTruncatedHeader : ImgStatus.ErrUnknownFormat, f)).info;
     }
-    pass (raw codec_head(f, bytes)).info;
+    ImgHeaderInfo:info = (raw codec_head(f, bytes, 0i64)).info;
+    // The mark of an icon is four weak bytes. It counts only with a directory that makes sense.
+    bool:icon = (f == ImgFormat.Ico) || (f == ImgFormat.Cur);
+    if (icon && (info.status == ImgStatus.ErrInvalidHeader)) { pass (raw bad_head(ImgStatus.ErrUnknownFormat, ImgFormat.Unknown)).info; }
+    pass info;
 };

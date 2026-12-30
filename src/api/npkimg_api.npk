@@ -17,21 +17,25 @@ use "../codecs/netpbm_tga.npk".*;
 use "../codecs/png_apng.npk".*;
 use "../codecs/qoi.npk".*;
 
-func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
+func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, int64:target, RowSink->:k, Budget->:b) never fails {
     pick (f) {
         (ImgFormat.Netpbm) { pass (raw netpbm_decode(src, k, b)); },
         (ImgFormat.Tga)    { pass (raw tga_decode(src, k, b)); },
         (ImgFormat.Qoi)    { pass (raw qoi_decode(src, k, b)); },
         (ImgFormat.Bmp)    { pass (raw bmp_decode(src, k, b)); },
+        (ImgFormat.Ico)    { pass (raw icon_decode(src, target, k, b)); },
+        (ImgFormat.Cur)    { pass (raw icon_decode(src, target, k, b)); },
         (ImgFormat.Png)    { pass (raw png_decode(src, k, b)); },
         (*)                { pass ImgStatus.ErrUnsupportedFormat; }
     }
 };
 
 // The colour profile, if the file has a good one.
-func:codec_icc = buffer(ImgFormat:f, fixed uint8[]:src, Budget->:b) never fails {
+func:codec_icc = buffer(ImgFormat:f, fixed uint8[]:src, int64:target, Budget->:b) never fails {
     pick (f) {
         (ImgFormat.Png) { pass (raw png_icc(src, b)); },
+        (ImgFormat.Ico) { pass (raw icon_icc(src, target, b)); },
+        (ImgFormat.Cur) { pass (raw icon_icc(src, target, b)); },
         (*)             { pass buffer_new(0i64); }
     }
 };
@@ -40,7 +44,8 @@ func:refused = DecodeResult(ImgStatus:s) pure never fails { pass DecodeResult{ s
 
 // Decodes a file of a known format. The size is checked before anything is allocated.
 pub func:decode_as = DecodeResult(ImgSession->:s, ImgFormat:f, fixed uint8[]:bytes, ImageLimits:lim, DecodeOptions:opt) never fails {
-    ImageHead:head = raw codec_head(f, bytes);
+    int64:target = opt.icon_target_px => int64;
+    ImageHead:head = raw codec_head(f, bytes, target);
     if (head.info.status != ImgStatus.Ok) { pass (raw refused(head.info.status)); }
     if ((opt.reduce_log2 < 0i32) || (opt.reduce_log2 > 3i32)) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
     int64:w = head.info.width => int64;
@@ -62,15 +67,17 @@ pub func:decode_as = DecodeResult(ImgSession->:s, ImgFormat:f, fixed uint8[]:byt
     int64:reduce = opt.reduce_log2 => int64;
     if (!(raw charge(@b, raw sink_cost(w, h, opt.out_format, reduce, turn)))) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
     RowSink:k = raw sink_open(w, h, opt.out_format, reduce, turn, move_to);
-    ImgStatus:done = raw codec_decode(f, bytes, @k, @b);
+    ImgStatus:done = raw codec_decode(f, bytes, target, @k, @b);
     if (done != ImgStatus.Ok) { pass (raw refused(done)); }
     warnings = warnings | k.warnings;
     buffer:icc = buffer_new(0i64);
     if ((flags & COLOR_HAS_ICC) != 0u8) {
-        icc = raw codec_icc(f, bytes, @b);
+        icc = raw codec_icc(f, bytes, target, @b);
         if (icc.len == 0i64) { flags = flags & ~COLOR_HAS_ICC; warnings = warnings | WARN_CHUNK_DROPPED; }
     }
     ImageSurface:info = raw sink_surface(@k, cicp, flags, is (opt.apply_orientation) : 1u8 : (head.orientation =>! uint8));
+    info.hotspot_x = (head.hot_x >> reduce) =>! int16;
+    info.hotspot_y = (head.hot_y >> reduce) =>! int16;
     ImageId:id = raw session_add(s, info, move(k.out), move(icc));
     if (id.i == NO_IMAGE.i) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
     pass DecodeResult{ status: ImgStatus.Ok, image: id, warnings: warnings };
@@ -123,7 +130,7 @@ func:codec_frame_decode = ImgStatus(AnimState:a, fixed uint8[]:src, FrameHead:f,
 pub func:anim_open = AnimInfo(ImgSession->:s, fixed uint8[]:bytes, ImageLimits:lim, PixelFormat:out_format) never fails {
     ImgFormat:f = raw sniff_format(bytes);
     if (f == ImgFormat.Unknown) { pass (raw no_animation(ImgStatus.ErrUnknownFormat)); }
-    ImageHead:head = raw codec_head(f, bytes);
+    ImageHead:head = raw codec_head(f, bytes, 0i64);
     if (head.info.status != ImgStatus.Ok) { pass (raw no_animation(head.info.status)); }
     int64:w = head.info.width => int64;
     int64:h = head.info.height => int64;
@@ -204,7 +211,7 @@ pub func:anim_next_frame = AnimFrame(ImgSession->:s, AnimId:id, fixed uint8[]:by
     drop draw_area(s.canvas[i][0i64...n], a.w, a.cell, f.area, k.out[0i64...k.out.len], k.stride, f.blend);
 
     Area:changed = is (a.index == 0i64) : Area{ x: 0i64, y: 0i64, w: a.w, h: a.h } : (raw union_of(past, f.area));
-    ColorMove:color = raw color_move((raw codec_head(a.format, bytes[0i64...a.head])).cicp);
+    ColorMove:color = raw color_move((raw codec_head(a.format, bytes[0i64...a.head], 0i64)).cicp);
     buffer:row = buffer_new(a.w * 8i64);
     buffer:narrow = buffer_new(a.w * 4i64);
     int64:o = s.pixels[slot].len;

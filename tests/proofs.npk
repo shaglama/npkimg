@@ -219,6 +219,28 @@ pub func:canvas_wide_harness = int32() never fails {
     pass 0i32;
 };
 
+// Icons hold whole PNG files. Their decoder has harnesses of its own, and here only its answers count.
+pub func:png_head_model = ImageHead(fixed uint8[]:src) never fails {
+    ImgStatus:s = is ((raw veil_int(0i64, 0i64, 1i64)) == 0i64) : ImgStatus.Ok : ImgStatus.ErrCorruptData;
+    pass (raw head_of(s, ImgFormat.Png, raw veil_int(5i64, 0i64, 9999i64), raw veil_int(3i64, 0i64, 9999i64), 8i64, 4i64, true));
+};
+
+pub func:png_decode_model = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
+    pass (is ((raw veil_int(0i64, 0i64, 1i64)) == 0i64) : ImgStatus.Ok : ImgStatus.ErrCorruptData);
+};
+
+pub func:icon_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    Budget:b = raw budget();
+    RowSink:k = raw plain_sink(5i64, 3i64);
+    int64:target = raw veil_int(16i64, -9i64, 999i64);
+    discard(raw icon_head(src[0i64...n], target));
+    ImgStatus:s = raw icon_decode(src[0i64...n], target, @k, @b);
+    if (s == ImgStatus.ErrOutputTooSmall) { pass 1i32; }
+    pass 0i32;
+};
+
 func:surface = ImageSurface(PixelFormat:f) pure never fails {
     pass ImageSurface{ id: NO_IMAGE, width: 5i32, height: 3i32, stride_bytes: (raw stride_of(5i64, f)) =>! int32, format: f, cicp: CICP_SRGB,
                        exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: 3i64 * (raw stride_of(5i64, f)) };
@@ -242,7 +264,7 @@ func:main = int32(cstring[]:argv) {
     int32:bad = (raw sink_turn_harness()) + (raw sink_turn_90_harness()) + (raw sink_wide_harness()) + (raw sink_reduce_harness()) + (raw netpbm_harness())
               + (raw tga_harness()) + (raw qoi_harness()) + (raw encode_harness()) + (raw bmp_harness()) + (raw png_parse_harness()) + (raw png_icc_harness())
               + (raw png_palette_harness()) + (raw png_grey_harness()) + (raw png_rgb_harness()) + (raw png_rgba_harness()) + (raw png_wide_harness())
-              + (raw png_grey_alpha_harness()) + (raw apng_harness()) + (raw canvas_harness()) + (raw canvas_wide_harness());
+              + (raw png_grey_alpha_harness()) + (raw apng_harness()) + (raw canvas_harness()) + (raw canvas_wide_harness()) + (raw icon_harness());
     exit bad;
 };
 

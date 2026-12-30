@@ -4,7 +4,7 @@ mod:images;
 //   decode FORMAT: out format, reduction, whether to turn it upright, the quota in bytes (0 = the default), the icon's size
 //   encode FORMAT: pixel format, width, height, an option of the encoder. The bytes are rows without gaps
 //   import: pixel format, out format, width, height, gap between rows
-// An image is answered as status, width, height, warnings and rows without gaps.
+// An image is answered as status, width, height, warnings with the hotspot above them, and rows without gaps.
 use "../src/api/npkimg_api.npk".*;
 use "../src/session/byte_cursor.npk".*;
 use "./batch.npk".*;
@@ -35,7 +35,8 @@ func:show = NIL(ImgSession->:s, DecodeResult:r) never fails {
         while (x < used) decreases (used - x) { rows[y * used + x] = px[y * stride + x]; x = x + 1i64; }
         y = y + 1i64;
     }
-    drop answer(r.status =>! int64, info.width => int64, h, r.warnings => int64, rows[0i64...rows.len]);
+    int64:hot = (info.hotspot_x => int64) + (info.hotspot_y => int64) * 65536i64;
+    drop answer(r.status =>! int64, info.width => int64, h, (r.warnings => int64) + hot * 4294967296i64, rows[0i64...rows.len]);
     pass NIL;
 };
 
