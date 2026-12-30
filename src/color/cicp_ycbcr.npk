@@ -1,0 +1,124 @@
+mod:cicp_ycbcr;
+
+// Colours that a file has in another form than sRGB: other primaries, and the YCbCr, CMYK and YCCK of JPEG.
+use "../contracts/pixel_types.npk".*;
+use "../session/byte_cursor.npk".*;
+use "./srgb_lut.npk".*;
+use "./premul_swizzle.npk".*;
+
+// What has to happen to pixels that a file declares with a CicpTag.
+#[derive(Copy)]
+pub enum:ColorPlan = {
+    Keep;               // they are sRGB
+    Convert;
+    CannotConvert;      // HDR, or something else that isn't converted here
+};
+
+#[derive(Copy)]
+pub struct:ColorMove = { ColorPlan:plan; bool:is_linear; int64[9]:m; };
+
+fixed int64[9]:SAME = [65536i64, 0i64, 0i64, 0i64, 65536i64, 0i64, 0i64, 0i64, 65536i64];
+
+// The SDR curves of BT.709, BT.601 and BT.2020 count as that of sRGB, as in browsers.
+pub func:color_move = ColorMove(CicpTag:tag) never fails {
+    ColorMove:none = ColorMove{ plan: ColorPlan.CannotConvert, is_linear: false, m: SAME };
+    if ((tag.matrix_coefficients != 0u8) || (tag.video_full_range_flag != 1u8)) { pass none; }
+    bool:is_linear = (tag.transfer_characteristics == 8u8);
+    pick (tag.transfer_characteristics) {
+        (1u8) { }, (6u8) { }, (8u8) { }, (13u8) { }, (14u8) { }, (15u8) { },
+        (*)   { pass none; }
+    }
+    pick (tag.color_primaries) {
+        (1u8)  { pass ColorMove{ plan: (is (is_linear) : ColorPlan.Convert : ColorPlan.Keep), is_linear: is_linear, m: SAME }; },
+        (9u8)  { pass ColorMove{ plan: ColorPlan.Convert, is_linear: is_linear, m: BT2020_TO_SRGB_Q16 }; },
+        (12u8) { pass ColorMove{ plan: ColorPlan.Convert, is_linear: is_linear, m: P3_TO_SRGB_Q16 }; },
+        (*)    { pass none; }
+    }
+};
+
+func:mixed = uint32(int64[9]:m, int64:row, int64:r, int64:g, int64:b) never fails {
+    int64:v = (m[row] * r + m[row + 1i64] * g + m[row + 2i64] * b + 32768i64) >> 16i64;
+    pass (is (v < 0i64) : 0u32 : (is (v > 65536i64) : 65536u32 : (v =>! uint32)));
+};
+
+// n pixels of straight RGBA in place, 8 bits each. Alpha stays.
+pub func:move_row8 = NIL(uint8[]:px, int64:n, ColorMove:to) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = i * 4i64;
+        int64[3]:l = [0i64, 0i64, 0i64];
+        int64:k = 0i64;
+        while (k < 3i64) decreases (3i64 - k) {
+            uint8:v = px[at + k];
+            l[k] = is (to.is_linear) : ((raw alpha_q16(v)) => int64) : (SRGB8_TO_LINEAR_Q16[v => int64] => int64);
+            k = k + 1i64;
+        }
+        px[at] = raw linear_q16_to_srgb8(raw mixed(to.m, 0i64, l[0i64], l[1i64], l[2i64]));
+        px[at + 1i64] = raw linear_q16_to_srgb8(raw mixed(to.m, 3i64, l[0i64], l[1i64], l[2i64]));
+        px[at + 2i64] = raw linear_q16_to_srgb8(raw mixed(to.m, 6i64, l[0i64], l[1i64], l[2i64]));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The same for Rgba16Unorm.
+pub func:move_row16 = NIL(uint8[]:px, int64:n, ColorMove:to) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = i * 8i64;
+        int64[3]:l = [0i64, 0i64, 0i64];
+        int64:k = 0i64;
+        while (k < 3i64) decreases (3i64 - k) {
+            uint32:v = raw load_u16(px, at + k * 2i64);
+            l[k] = is (to.is_linear) : ((v + (v >> 15u32)) => int64) : ((raw light_of_u16(v)) => int64);
+            k = k + 1i64;
+        }
+        drop store_u16(px, at, raw u16_of_light(raw mixed(to.m, 0i64, l[0i64], l[1i64], l[2i64])));
+        drop store_u16(px, at + 2i64, raw u16_of_light(raw mixed(to.m, 3i64, l[0i64], l[1i64], l[2i64])));
+        drop store_u16(px, at + 4i64, raw u16_of_light(raw mixed(to.m, 6i64, l[0i64], l[1i64], l[2i64])));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:clamp_u8 = uint8(int32:v) pure never fails { pass (is (v < 0i32) : 0u8 : (is (v > 255i32) : 255u8 : (v =>! uint8))); };
+
+// JFIF's YCbCr, full range, as libjpeg computes it.
+pub func:ycbcr_pixel = uint32(int32:y, int32:cb, int32:cr) pure never fails {
+    int32:u = cb -% 128i32;
+    int32:v = cr -% 128i32;
+    int32:r = y +% ((91881i32 *% v +% 32768i32) >> 16i32);
+    int32:g = y +% ((-22554i32 *% u -% 46802i32 *% v +% 32768i32) >> 16i32);
+    int32:b = y +% ((116130i32 *% u +% 32768i32) >> 16i32);
+    pass (((raw clamp_u8(r)) => uint32) | (((raw clamp_u8(g)) => uint32) << 8u32) | (((raw clamp_u8(b)) => uint32) << 16u32) | 4278190080u32);
+};
+
+// n pixels of three rows to straight RGBA.
+pub func:ycbcr_row = NIL(uint8[]:dst, fixed uint8[]:y, fixed uint8[]:cb, fixed uint8[]:cr, int64:n) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop store_le32(dst, i * 4i64, raw ycbcr_pixel(y[i] => int32, cb[i] => int32, cr[i] => int32));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Four rows as a JPEG file has them. With `ycck` the first three are YCbCr of the inks. With `inverted`, which is
+// how Adobe's programs store them, 255 means no ink.
+pub func:cmyk_row = NIL(uint8[]:dst, fixed uint8[]:c, fixed uint8[]:m, fixed uint8[]:y, fixed uint8[]:k, int64:n,
+                        bool:ycck, bool:inverted) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:p = (c[i] => uint32) | ((m[i] => uint32) << 8u32) | ((y[i] => uint32) << 16u32);
+        // libjpeg writes the inks of YCCK as 255 minus the RGB that the three rows give.
+        if (ycck) { p = ~(raw ycbcr_pixel(c[i] => int32, m[i] => int32, y[i] => int32)); }
+        uint8:black = k[i];
+        if (!inverted) { p = ~p; black = 255u8 - black; }
+        dst[i * 4i64] = raw premul_u8(p =>! uint8, black);
+        dst[i * 4i64 + 1i64] = raw premul_u8((p >> 8u32) =>! uint8, black);
+        dst[i * 4i64 + 2i64] = raw premul_u8((p >> 16u32) =>! uint8, black);
+        dst[i * 4i64 + 3i64] = 255u8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};

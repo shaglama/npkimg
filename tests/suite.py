@@ -74,6 +74,12 @@ class Program:
         assert at == len(out) and len(answers) == len(cases), f"{what}: {len(answers)} answers to {len(cases)} cases"
         return answers
 
+    def no_floats(self) -> None:
+        """No instruction of the program works with floating point."""
+        body = [line for line in self.ir.read_text().splitlines() if line.startswith("  ")]
+        found = [line for line in body if re.search(r"\b(half|bfloat|float|double|fp128|x86_fp80)\b", line)]
+        assert body and not found, found[:3]
+
     def prove(self, *entries: str, traps: str | None = None, domains: str = "") -> None:
         """Every check that NIKOS makes on what these functions reach is proven. Without names: nikos_proof_harness.
         `domains="interval"` leaves out the manifest's domain, which takes long on large functions."""

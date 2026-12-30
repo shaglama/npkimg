@@ -1,0 +1,282 @@
+mod:premul_swizzle;
+
+// Rows of pixels from one format to another. Between any two of them the way goes through straight RGBA of
+// 8 or 16 bits, or through linear light. A row that its view has no room for traps like any other index.
+use "../contracts/pixel_types.npk".*;
+use "../session/byte_cursor.npk".*;
+use "./srgb_lut.npk".*;
+
+// c * a / 255, rounded. What every 8-bit premultiplied pixel of npkgui means.
+pub func:premul_u8 = uint8(uint8:c, uint8:a) pure never fails {
+    uint32:t = (c => uint32) * (a => uint32) + 128u32;
+    pass (((t + (t >> 8u32)) >> 8u32) =>! uint8);
+};
+
+// The way back. premul_u8 of the result gives c again, unless c was more than a, which no pixel should have.
+pub func:unpremul_u8 = uint8(uint8:c, uint8:a) pure never fails {
+    if (a == 0u8) { pass 0u8; }
+    uint32:v = ((c => uint32) * 255u32 + ((a => uint32) >> 1u32)) / (a => uint32);
+    pass (is (v > 255u32) : 255u8 : (v =>! uint8));
+};
+
+// 16 bits to 8, rounded as libpng does. It is v / 257 to the nearest.
+pub func:narrow_u16 = uint8(uint32:v) pure never fails { pass (((v * 255u32 + 32895u32) >> 16u32) =>! uint8); };
+
+fixed uint32[16]:BAYER4 = [
+    0u32, 8u32, 2u32, 10u32, 12u32, 4u32, 14u32, 6u32, 3u32, 11u32, 1u32, 9u32, 15u32, 7u32, 13u32, 5u32
+];
+
+// The same with the threshold of a place in a 4 x 4 pattern in place of the half.
+pub func:dither_u16 = uint8(uint32:v, int64:x, int64:y) never fails {
+    uint32:t = BAYER4[(y & 3i64) * 4i64 + (x & 3i64)] * 4096u32 + 2048u32;
+    pass (((v * 255u32 + t) / 65535u32) =>! uint8);
+};
+
+// Coverage from 0 to 65536.
+pub func:alpha_q16 = uint32(uint8:a) pure never fails { pass (((a => uint32) * 65793u32 + 128u32) >> 8u32); };
+pub func:alpha_u8 = uint8(uint32:a_q16) pure never fails { pass (((a_q16 * 255u32 + 32768u32) >> 16u32) =>! uint8); };
+
+// Grey as Pillow and libjpeg have it. Of a grey pixel it is the value itself.
+pub func:luma_u8 = uint8(uint32:r, uint32:g, uint32:b) pure never fails {
+    pass (((r * 19595u32 + g * 38470u32 + b * 7471u32 + 32768u32) >> 16u32) =>! uint8);
+};
+
+// The light of a 16-bit code value, and back: straight lines between the entries of the 8-bit table. With
+// all rounding they are less than one and a half units off the curve.
+pub func:light_of_u16 = uint32(uint32:v) never fails {
+    uint32:u = is (v > 65535u32) : 65535u32 : v;
+    uint32:k = u / 257u32;
+    uint32:part = u - k * 257u32;
+    uint32:low = SRGB8_TO_LINEAR_Q16[k => int64];
+    if (part == 0u32) { pass low; }
+    uint32:step = SRGB8_TO_LINEAR_Q16[(k + 1u32) => int64] -% low;
+    pass (low +% (step *% part +% 128u32) / 257u32);
+};
+
+pub func:u16_of_light = uint32(uint32:light) never fails {
+    if (light >= 65536u32) { pass 65535u32; }
+    int64:k = (raw linear_q16_to_srgb8(light)) => int64;
+    if ((SRGB8_TO_LINEAR_Q16[k] > light) && (k > 0i64)) { k = k - 1i64; }
+    if (k >= 255i64) { pass 65535u32; }
+    uint32:low = SRGB8_TO_LINEAR_Q16[k];
+    uint32:step = SRGB8_TO_LINEAR_Q16[k + 1i64] -% low;
+    if ((step == 0u32) || (light < low)) { pass ((k =>! uint32) *% 257u32); }
+    pass (((k =>! uint32) *% 257u32) +% (((light -% low) *% 257u32 +% (step >> 1u32)) / step));
+};
+
+// Four pixels at a time: RGBA to BGRA or back.
+func:swap_x4 = simd<uint32, 4>(simd<uint32, 4>:p) pure never fails {
+    pass ((p & simd(4278255360u32)) | ((p >> simd(16u32)) & simd(255u32)) | ((p & simd(255u32)) << simd(16u32)));
+};
+
+// premul_u8 on the three colours of four pixels. Red and blue share a lane: neither half can reach 65536.
+func:premul_x4 = simd<uint32, 4>(simd<uint32, 4>:p) pure never fails {
+    simd<uint32, 4>:a = p >> simd(24u32);
+    simd<uint32, 4>:rb = (p & simd(16711935u32)) *% a +% simd(8388736u32);
+    rb = ((rb +% ((rb >> simd(8u32)) & simd(16711935u32))) >> simd(8u32)) & simd(16711935u32);
+    simd<uint32, 4>:g = ((p >> simd(8u32)) & simd(255u32)) *% a +% simd(128u32);
+    g = ((g +% (g >> simd(8u32))) >> simd(8u32)) << simd(8u32);
+    pass (rb | g | (p & simd(4278190080u32)));
+};
+
+func:swap_1 = uint32(uint32:p) pure never fails {
+    pass ((p & 4278255360u32) | ((p >> 16u32) & 255u32) | ((p & 255u32) << 16u32));
+};
+
+func:premul_1 = uint32(uint32:p) pure never fails {
+    uint32:a = p >> 24u32;
+    uint32:rb = (p & 16711935u32) *% a +% 8388736u32;
+    rb = ((rb +% ((rb >> 8u32) & 16711935u32)) >> 8u32) & 16711935u32;
+    uint32:g = ((p >> 8u32) & 255u32) *% a +% 128u32;
+    g = ((g +% (g >> 8u32)) >> 8u32) << 8u32;
+    pass (rb | g | (p & 4278190080u32));
+};
+
+// n pixels of four bytes, whose bytes 0 and 2 change places when `swap` is set and whose colours are multiplied by
+// their alpha when `premul` is. `dst` may be `src`.
+pub func:convert_rgba8 = NIL(uint8[]:dst, fixed uint8[]:src, int64:n, bool:swap, bool:premul) never fails {
+    int64:i = 0i64;
+    while (n - i >= 4i64) decreases (n - i) {
+        simd<uint32, 4>:p = raw load_px4(src, i * 4i64);
+        if (premul) { p = raw premul_x4(p); }
+        if (swap) { p = raw swap_x4(p); }
+        drop store_px4(dst, i * 4i64, p);
+        i = i + 4i64;
+    }
+    while (i < n) decreases (n - i) {
+        uint32:p = raw load_le32(src, i * 4i64);
+        if (premul) { p = raw premul_1(p); }
+        if (swap) { p = raw swap_1(p); }
+        drop store_le32(dst, i * 4i64, p);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:unpremul_row = NIL(uint8[]:px, int64:n) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = i * 4i64;
+        uint8:a = px[at + 3i64];
+        if (a != 255u8) {
+            px[at] = raw unpremul_u8(px[at], a);
+            px[at + 1i64] = raw unpremul_u8(px[at + 1i64], a);
+            px[at + 2i64] = raw unpremul_u8(px[at + 2i64], a);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:load_u16 = uint32(fixed uint8[]:src, int64:at) never fails { pass ((src[at] => uint32) | ((src[at + 1i64] => uint32) << 8u32)); };
+
+pub func:store_u16 = NIL(uint8[]:dst, int64:at, uint32:v) never fails {
+    dst[at] = v =>! uint8;
+    dst[at + 1i64] = (v >> 8u32) =>! uint8;
+    pass NIL;
+};
+
+// Straight RGBA of 8 bits to premultiplied linear light, and back.
+func:q16_of = simd<int32, 4>(uint32:r, uint32:g, uint32:b, uint32:a) pure never fails {
+    // Light times coverage is at most 2^32, which is why this is done in 64 bits.
+    uint64:k = a => uint64;
+    uint64:lr = ((r => uint64) *% k +% 32768u64) >> 16u64;
+    uint64:lg = ((g => uint64) *% k +% 32768u64) >> 16u64;
+    uint64:lb = ((b => uint64) *% k +% 32768u64) >> 16u64;
+    simd<int32, 4>:v = simd(lr =>! int32, lg =>! int32, lb =>! int32, a =>! int32);
+    pass v;
+};
+
+// The light of a colour without its coverage.
+func:straight = uint32(int32:c, uint64:a) pure never fails {
+    uint64:v = (is (c < 0i32) : 0i32 : c) =>! uint64;
+    if (a == 0u64) { pass 0u32; }
+    uint64:s = ((v << 16u64) +% (a >> 1u64)) / a;
+    pass (is (s > 65536u64) : 65536u32 : (s =>! uint32));
+};
+
+func:coverage = uint32(int32:a) pure never fails { pass (is (a < 0i32) : 0u32 : (is (a > 65536i32) : 65536u32 : (a =>! uint32))); };
+
+// n pixels of any format but Rgba16Unorm and RgbaQ16Linear, which these narrow, to straight RGBA of 8 bits.
+pub func:row_to_rgba8 = NIL(uint8[]:dst, fixed uint8[]:src, int64:n, PixelFormat:f) never fails {
+    pick (f) {
+        (PixelFormat.Rgba8Srgb)   { drop copy_bytes(dst, 0i64, src, 0i64, n * 4i64); pass NIL; },
+        (PixelFormat.Bgra8Srgb)   { drop convert_rgba8(dst, src, n, true, false); pass NIL; },
+        (PixelFormat.Rgba8Premul) { drop copy_bytes(dst, 0i64, src, 0i64, n * 4i64); drop unpremul_row(dst, n); pass NIL; },
+        (PixelFormat.Bgra8Premul) { drop convert_rgba8(dst, src, n, true, false); drop unpremul_row(dst, n); pass NIL; },
+        (*)                       { }
+    }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:to = i * 4i64;
+        pick (f) {
+            (PixelFormat.R8Unorm) {
+                uint8:v = src[i];
+                dst[to] = v; dst[to + 1i64] = v; dst[to + 2i64] = v; dst[to + 3i64] = 255u8;
+            },
+            (PixelFormat.Rg8Unorm) {
+                uint8:v = src[i * 2i64];
+                dst[to] = v; dst[to + 1i64] = v; dst[to + 2i64] = v; dst[to + 3i64] = src[i * 2i64 + 1i64];
+            },
+            (PixelFormat.Rgb8Srgb) {
+                dst[to] = src[i * 3i64]; dst[to + 1i64] = src[i * 3i64 + 1i64]; dst[to + 2i64] = src[i * 3i64 + 2i64]; dst[to + 3i64] = 255u8;
+            },
+            (PixelFormat.Rgba16Unorm) {
+                dst[to] = raw narrow_u16(raw load_u16(src, i * 8i64));
+                dst[to + 1i64] = raw narrow_u16(raw load_u16(src, i * 8i64 + 2i64));
+                dst[to + 2i64] = raw narrow_u16(raw load_u16(src, i * 8i64 + 4i64));
+                dst[to + 3i64] = raw narrow_u16(raw load_u16(src, i * 8i64 + 6i64));
+            },
+            (*) {
+                simd<int32, 4>:v = raw load_q16(src, i * 16i64);
+                uint32:a = raw coverage(v[3i64]);
+                dst[to] = raw linear_q16_to_srgb8(raw straight(v[0i64], a => uint64));
+                dst[to + 1i64] = raw linear_q16_to_srgb8(raw straight(v[1i64], a => uint64));
+                dst[to + 2i64] = raw linear_q16_to_srgb8(raw straight(v[2i64], a => uint64));
+                dst[to + 3i64] = raw alpha_u8(a);
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// And from there to any format.
+pub func:row_from_rgba8 = NIL(uint8[]:dst, fixed uint8[]:src, int64:n, PixelFormat:f) never fails {
+    pick (f) {
+        (PixelFormat.Rgba8Srgb)   { drop copy_bytes(dst, 0i64, src, 0i64, n * 4i64); pass NIL; },
+        (PixelFormat.Bgra8Srgb)   { drop convert_rgba8(dst, src, n, true, false); pass NIL; },
+        (PixelFormat.Rgba8Premul) { drop convert_rgba8(dst, src, n, false, true); pass NIL; },
+        (PixelFormat.Bgra8Premul) { drop convert_rgba8(dst, src, n, true, true); pass NIL; },
+        (*)                       { }
+    }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:r = src[i * 4i64];
+        uint8:g = src[i * 4i64 + 1i64];
+        uint8:b = src[i * 4i64 + 2i64];
+        uint8:a = src[i * 4i64 + 3i64];
+        pick (f) {
+            (PixelFormat.R8Unorm)  { dst[i] = raw luma_u8(r => uint32, g => uint32, b => uint32); },
+            (PixelFormat.Rg8Unorm) {
+                dst[i * 2i64] = raw luma_u8(r => uint32, g => uint32, b => uint32);
+                dst[i * 2i64 + 1i64] = a;
+            },
+            (PixelFormat.Rgb8Srgb) { dst[i * 3i64] = r; dst[i * 3i64 + 1i64] = g; dst[i * 3i64 + 2i64] = b; },
+            (PixelFormat.Rgba16Unorm) {
+                drop store_u16(dst, i * 8i64, (r => uint32) * 257u32);
+                drop store_u16(dst, i * 8i64 + 2i64, (g => uint32) * 257u32);
+                drop store_u16(dst, i * 8i64 + 4i64, (b => uint32) * 257u32);
+                drop store_u16(dst, i * 8i64 + 6i64, (a => uint32) * 257u32);
+            },
+            (*) {
+                drop store_q16(dst, i * 16i64, raw q16_of(SRGB8_TO_LINEAR_Q16[r => int64], SRGB8_TO_LINEAR_Q16[g => int64],
+                                                         SRGB8_TO_LINEAR_Q16[b => int64], raw alpha_q16(a)));
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// n pixels of Rgba16Unorm to straight RGBA of 8 bits. With a dither, x runs from 0 and y is the row.
+pub func:row_narrow = NIL(uint8[]:dst, fixed uint8[]:src, int64:n, DitherMode:dither, int64:y) never fails {
+    if (dither == DitherMode.None) { drop row_to_rgba8(dst, src, n, PixelFormat.Rgba16Unorm); pass NIL; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        dst[i * 4i64] = raw dither_u16(raw load_u16(src, i * 8i64), i, y);
+        dst[i * 4i64 + 1i64] = raw dither_u16(raw load_u16(src, i * 8i64 + 2i64), i, y);
+        dst[i * 4i64 + 2i64] = raw dither_u16(raw load_u16(src, i * 8i64 + 4i64), i, y);
+        dst[i * 4i64 + 3i64] = raw narrow_u16(raw load_u16(src, i * 8i64 + 6i64));      // coverage stays as it is
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Rgba16Unorm to RgbaQ16Linear, and back.
+pub func:row_linear_of_16 = NIL(uint8[]:dst, fixed uint8[]:src, int64:n) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = i * 8i64;
+        uint32:a = raw load_u16(src, at + 6i64);
+        drop store_q16(dst, i * 16i64, raw q16_of(raw light_of_u16(raw load_u16(src, at)), raw light_of_u16(raw load_u16(src, at + 2i64)),
+                                                 raw light_of_u16(raw load_u16(src, at + 4i64)), a + (a >> 15u32)));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:row_16_of_linear = NIL(uint8[]:dst, fixed uint8[]:src, int64:n) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        simd<int32, 4>:v = raw load_q16(src, i * 16i64);
+        uint32:a = raw coverage(v[3i64]);
+        int64:at = i * 8i64;
+        drop store_u16(dst, at, raw u16_of_light(raw straight(v[0i64], a => uint64)));
+        drop store_u16(dst, at + 2i64, raw u16_of_light(raw straight(v[1i64], a => uint64)));
+        drop store_u16(dst, at + 4i64, raw u16_of_light(raw straight(v[2i64], a => uint64)));
+        drop store_u16(dst, at + 6i64, a - (is (a > 32767u32) : 1u32 : 0u32));
+        i = i + 1i64;
+    }
+    pass NIL;
+};

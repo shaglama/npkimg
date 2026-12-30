@@ -1,0 +1,194 @@
+mod:wp04_color;
+
+// WP-04 to WP-06. Without arguments the harnesses, else the cases of wp04_color.py.
+use "../src/contracts/pixel_types.npk".*;
+use "../src/session/byte_cursor.npk".*;
+use "../src/color/srgb_lut.npk".*;
+use "../src/color/premul_swizzle.npk".*;
+use "../src/color/cicp_ycbcr.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+fixed PixelFormat[9]:ALL = [PixelFormat.R8Unorm, PixelFormat.Rg8Unorm, PixelFormat.Rgb8Srgb, PixelFormat.Rgba8Srgb, PixelFormat.Bgra8Srgb,
+                            PixelFormat.Rgba8Premul, PixelFormat.Bgra8Premul, PixelFormat.Rgba16Unorm, PixelFormat.RgbaQ16Linear];
+
+// Every input there is. The answer has the first one that is wrong.
+func:exhaustive = int64(string:what) never fails {
+    int64:i = 0i64;
+    if (string_equals(what, "to_srgb8")) {
+        uint8:v = 0u8;                      // how many thresholds are at or below i: the definition itself
+        while (i <= 65536i64) decreases (65536i64 - i) {
+            while (v < 255u8) decreases ((255u8 - v) => int64) {
+                if (LINEAR_TO_SRGB8_THRESHOLDS[v => int64] > (i =>! uint32)) { break; }
+                v = v + 1u8;
+            }
+            if ((raw linear_q16_to_srgb8(i =>! uint32)) != v) { pass i; }
+            i = i + 1i64;
+        }
+        while (i < 65792i64) decreases (65792i64 - i) {
+            int64:c = i - 65537i64;
+            if ((raw linear_q16_to_srgb8(SRGB8_TO_LINEAR_Q16[c])) != (c =>! uint8)) { pass i; }
+            i = i + 1i64;
+        }
+        if ((raw linear_q16_to_srgb8(4294967295u32)) != 255u8) { pass i; }
+    } else if (string_equals(what, "premul")) {
+        while (i < 65536i64) decreases (65536i64 - i) {
+            uint8:a = (i >> 8i64) =>! uint8;
+            uint8:c = i =>! uint8;
+            if (((raw premul_u8(c, a)) => int64) != ((2i64 * (c => int64) * (a => int64) + 255i64) / 510i64)) { pass i; }
+            if ((c <= a) && ((raw premul_u8(raw unpremul_u8(c, a), a)) != c)) { pass i; }
+            if ((c > a) && (a > 0u8) && ((raw unpremul_u8(c, a)) != 255u8)) { pass i; }
+            i = i + 1i64;
+        }
+    } else if (string_equals(what, "narrow")) {
+        while (i < 65536i64) decreases (65536i64 - i) {
+            if (((raw narrow_u16(i =>! uint32)) => int64) != ((i + 128i64) / 257i64)) { pass i; }
+            // the 16 places of the pattern together keep the value
+            int64:sum = 0i64;
+            int64:k = 0i64;
+            while (k < 16i64) decreases (16i64 - k) { sum = sum + ((raw dither_u16(i =>! uint32, k % 4i64, k / 4i64)) => int64); k = k + 1i64; }
+            int64:off = sum * 65535i64 - i * 255i64 * 16i64;
+            if ((off > 32768i64) || (off < -32768i64)) { pass i; }
+            uint32:back = raw u16_of_light(raw light_of_u16(i =>! uint32));
+            int64:gap = (back => int64) - i;
+            if ((gap > 7i64) || (gap < -7i64)) { pass i; }
+            i = i + 1i64;
+        }
+    } else {
+        while (i < 256i64) decreases (256i64 - i) {
+            uint8:a = i =>! uint8;
+            if ((raw alpha_u8(raw alpha_q16(a))) != a) { pass i; }
+            if ((raw luma_u8(a => uint32, a => uint32, a => uint32)) != a) { pass i; }
+            i = i + 1i64;
+        }
+        if (((raw alpha_q16(255u8)) != 65536u32) || ((raw alpha_q16(0u8)) != 0u32)) { pass i; }
+    }
+    pass -1i64;
+};
+
+func:run = NIL(string:what, fixed uint8[]:src, int64[6]:n) never fails {
+    if (string_equals(what, "to8") || string_equals(what, "from8")) {
+        // n pixels of format n[1], beginning n[2] bytes into the view, written n[3] bytes into another
+        PixelFormat:f = ALL[n[1i64]];
+        bool:is_to = string_equals(what, "to8");
+        int64:out = n[0i64] * (is (is_to) : 4i64 : (raw bytes_per_pixel(f)));
+        buffer:b = buffer_new(out + n[3i64]);
+        if (is_to) { drop row_to_rgba8(b[n[3i64]...(n[3i64] + out)], src[n[2i64]...src.len], n[0i64], f); }
+        else       { drop row_from_rgba8(b[n[3i64]...(n[3i64] + out)], src[n[2i64]...src.len], n[0i64], f); }
+        drop answer(0i64, 0i64, 0i64, 0i64, b[n[3i64]...(n[3i64] + out)]);
+    } else if (string_equals(what, "linear16") || string_equals(what, "back16") || string_equals(what, "dither")) {
+        int64:size = is (string_equals(what, "linear16")) : 16i64 : (is (string_equals(what, "dither")) : 4i64 : 8i64);
+        buffer:b = buffer_new(n[0i64] * size);
+        if (size == 16i64)     { drop row_linear_of_16(b[0i64...b.len], src, n[0i64]); }
+        else if (size == 8i64) { drop row_16_of_linear(b[0i64...b.len], src, n[0i64]); }
+        else                   { drop row_narrow(b[0i64...b.len], src, n[0i64], DitherMode.Bayer4, n[1i64]); }
+        drop answer(0i64, 0i64, 0i64, 0i64, b[0i64...b.len]);
+    } else if (string_equals(what, "move8") || string_equals(what, "move16")) {
+        ColorMove:m = raw color_move(CicpTag{ color_primaries: n[1i64] =>! uint8, transfer_characteristics: n[2i64] =>! uint8,
+                                              matrix_coefficients: n[3i64] =>! uint8, video_full_range_flag: n[4i64] =>! uint8 });
+        buffer:b = buffer_new(src.len);
+        drop copy_bytes(b[0i64...src.len], 0i64, src, 0i64, src.len);
+        if (m.plan == ColorPlan.Convert) {
+            if (string_equals(what, "move8")) { drop move_row8(b[0i64...src.len], n[0i64], m); }
+            else                              { drop move_row16(b[0i64...src.len], n[0i64], m); }
+        }
+        drop answer(m.plan =>! int64, 0i64, 0i64, 0i64, b[0i64...src.len]);
+    } else if (string_equals(what, "ycbcr")) {
+        int64:w = n[0i64];
+        buffer:b = buffer_new(w * 4i64);
+        drop ycbcr_row(b[0i64...b.len], src[0i64...w], src[w...(2i64 * w)], src[(2i64 * w)...(3i64 * w)], w);
+        drop answer(0i64, 0i64, 0i64, 0i64, b[0i64...b.len]);
+    } else {
+        int64:w = n[0i64];
+        buffer:b = buffer_new(w * 4i64);
+        drop cmyk_row(b[0i64...b.len], src[0i64...w], src[w...(2i64 * w)], src[(2i64 * w)...(3i64 * w)], src[(3i64 * w)...(4i64 * w)], w,
+                      n[1i64] == 1i64, n[2i64] == 1i64);
+        drop answer(0i64, 0i64, 0i64, 0i64, b[0i64...b.len]);
+    }
+    pass NIL;
+};
+
+// Any pixels, any number of them, every format.
+pub func:rows_harness = int32() never fails {
+    buffer:a = buffer_new(160i64);
+    buffer:b = buffer_new(160i64);
+    drop veil_bytes(a[0i64...160i64]);
+    int64:n = raw veil_int(7i64, 0i64, 9i64);
+    int64:i = 0i64;
+    while (i < 9i64) decreases (9i64 - i) {
+        PixelFormat:f = ALL[i];
+        drop row_to_rgba8(b[0i64...(n * 4i64)], a[0i64...(n * (raw bytes_per_pixel(f)))], n, f);
+        drop row_from_rgba8(b[0i64...(n * (raw bytes_per_pixel(f)))], a[0i64...(n * 4i64)], n, f);
+        i = i + 1i64;
+    }
+    pass 0i32;
+};
+
+pub func:wide_harness = int32() never fails {
+    buffer:a = buffer_new(160i64);
+    buffer:b = buffer_new(160i64);
+    drop veil_bytes(a[0i64...160i64]);
+    int64:n = raw veil_int(7i64, 0i64, 9i64);
+    drop row_linear_of_16(b[0i64...(n * 16i64)], a[0i64...(n * 8i64)], n);
+    drop row_16_of_linear(b[0i64...(n * 8i64)], a[0i64...(n * 16i64)], n);
+    drop row_narrow(b[0i64...(n * 4i64)], a[0i64...(n * 8i64)], n, DitherMode.Bayer4, raw veil_int(3i64, 0i64, 99i64));
+    pass 0i32;
+};
+
+pub func:color_harness = int32() never fails {
+    buffer:a = buffer_new(160i64);
+    buffer:b = buffer_new(160i64);
+    drop veil_bytes(a[0i64...160i64]);
+    int64:n = raw veil_int(7i64, 0i64, 9i64);
+    CicpTag:t = CicpTag{ color_primaries: a[0i64], transfer_characteristics: a[1i64], matrix_coefficients: a[2i64], video_full_range_flag: a[3i64] };
+    ColorMove:m = raw color_move(t);
+    drop move_row8(a[0i64...(n * 4i64)], n, m);
+    drop move_row16(a[0i64...(n * 8i64)], n, m);
+    drop ycbcr_row(b[0i64...(n * 4i64)], a[0i64...n], a[9i64...(9i64 + n)], a[20i64...(20i64 + n)], n);
+    drop cmyk_row(b[0i64...(n * 4i64)], a[0i64...n], a[9i64...(9i64 + n)], a[20i64...(20i64 + n)], a[30i64...(30i64 + n)], n, a[4i64] == 1u8, a[5i64] == 1u8);
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) {
+        discard(raw rows_harness());
+        discard(raw wide_harness());
+        exit (raw color_harness());
+    }
+    string:what = raw arg(argv, 1i64);
+    if (argv.len == 2i64) {
+        int64:wrong = raw exhaustive(what);
+        if (wrong >= 0i64) { drop say(STDERR, "wrong"); exit 1i32; }
+        exit 0i32;
+    }
+    FileBytes:file = raw load_file(raw arg(argv, 2i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        drop run(what, file.bytes[c.from...c.to], c.n);
+        at = c.to;
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
