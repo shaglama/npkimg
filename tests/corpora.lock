@@ -1,0 +1,7 @@
+# SHA-256, source, folder below ~/.cache/npkimg/corpora. tests/corpora.py says how the sum is taken and fetches them.
+0294b244c95a8342c01b00010cf34abdcabc7c6a34fd0fe1bd963917537bfdc8  http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz  pngsuite
+f1b1f18c4f310b76bf317378e64f25b84f875a3d0976fab33ff10befdb35d13f  https://entropymine.com/jason/bmpsuite/releases/bmpsuite-2.8.zip  bmpsuite
+bd557fb208222478d9eefcae59fb473d10e047fd7a8885fcff48861f86599165  https://qoiformat.org/qoi_test_images.zip  qoi
+15481c8e814a3f88bd9f8c24a68729fe2f4968d4323b8d3d5882e35e81c99a52  git+https://github.com/libjpeg-turbo/libjpeg-turbo@c85e6b905bf237038faa936dab160ebfc5da0344#testimages  jpeg
+ded8400d2571a06bf1ceab223af4f83f64aa764a02c7195792d06d2d42124c0b  git+https://github.com/webmproject/libwebp-test-data@06ddd96e276c2c638a72d39d3c0f340afd61978c  webp
+72a635cb3d2f3524c51620cdde406b217204e8a6a06c6a096ff8ed4b5fd6e27b  https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.051/fonts/NotoColorEmoji.ttf  emoji
