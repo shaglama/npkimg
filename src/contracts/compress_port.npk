@@ -1,0 +1,78 @@
+mod:compress_port;
+
+// The only file that knows npkcompress, which has to be checked out next to this repository.
+pub use "../../../npkcompress/src/checksum/adler_crc32.npk".{CRC32_INIT, crc32_update};
+use "../../../npkcompress/src/api/npkcompress_api.npk".*;
+use "./errors.npk".*;
+
+pub fixed int64:INFLATER_BYTES = 49152i64;          // what an open Inflater holds: 32 KiB of window, and its tables
+pub fixed int64:DEFLATER_BYTES = 1441792i64;
+pub fixed int64:LZW_BYTES      = 32768i64;          // during a call of lzw_all
+
+#[derive(Copy)]
+pub struct:ZStep = {
+    ImgStatus:status;           // ErrTruncatedData asks for more input, unless `last` was set
+    int64:bytes_read;
+    int64:bytes_written;
+    bool:done;                  // the stream has ended
+};
+
+func:status_of = ImgStatus(CmpStatus:e) pure never fails {
+    pick (e) {
+        (CmpStatus.Ok)                     { pass ImgStatus.Ok; },
+        (CmpStatus.ErrTruncatedInput)      { pass ImgStatus.ErrTruncatedData; },
+        (CmpStatus.ErrOutputLimitExceeded) { pass ImgStatus.ErrCompressedSizeMismatch; },
+        (*)                                { pass ImgStatus.ErrCorruptData; }
+    }
+};
+
+func:limits_for = CompressLimits(int64:most_out) pure never fails {
+    pass CompressLimits{ max_output_bytes: most_out, max_window_bytes: 32768i64, max_expansion_ratio: 0i64,
+                         max_members: 1i64, max_header_bytes: 64i64, max_ticks: 0i64 };
+};
+
+// One zlib stream that comes in pieces, as in the IDAT chunks of a PNG file.
+pub struct:Inflater = { hidden CompressSession:z; hidden StreamId:id; };
+
+// The stream may give `most_out` bytes. One more is ErrCompressedSizeMismatch.
+pub func:inflate_open = Inflater(int64:most_out) never fails {
+    CompressSession:z = raw cmp_session_new(raw limits_for(most_out));
+    StreamId:id = raw cmp_open_decoder(@z, CodecKind.Zlib, NO_DICT);
+    pass Inflater{ z: move(z), id: id };
+};
+
+// Goes on until `src` is used up, `dst` is full or the stream ends.
+pub func:inflate_step = ZStep(Inflater->:f, fixed uint8[]:src, uint8[]:dst, bool:is_last) never fails {
+    StepOutcome:r = raw cmp_step(@f.z, f.id, src, dst, is (is_last) : FlushMode.Finish : FlushMode.NoFlush);
+    pass ZStep{ status: raw status_of(r.err), bytes_read: r.bytes_read, bytes_written: r.bytes_written,
+                done: (r.status == StepStatus.StreamDone) };
+};
+
+pub struct:Deflater = { hidden CompressSession:z; hidden StreamId:id; };
+
+// Levels 0 to 9.
+pub func:deflate_open = Deflater(int32:level) never fails {
+    CompressSession:z = raw cmp_session_new(raw limits_for(140737488355328i64));
+    int32:l = is (level < 0i32) : 0i32 : (is (level > 9i32) : 9i32 : level);
+    StreamId:id = raw cmp_open_encoder(@z, CodecKind.Zlib, l, NO_DICT);
+    pass Deflater{ z: move(z), id: id };
+};
+
+// With `is_last` call it until it is done: `dst` may be too small for what is left.
+pub func:deflate_step = ZStep(Deflater->:f, fixed uint8[]:src, uint8[]:dst, bool:is_last) never fails {
+    StepOutcome:r = raw cmp_step(@f.z, f.id, src, dst, is (is_last) : FlushMode.Finish : FlushMode.NoFlush);
+    pass ZStep{ status: raw status_of(r.err), bytes_read: r.bytes_read, bytes_written: r.bytes_written,
+                done: (r.status == StepStatus.StreamDone) };
+};
+
+// No zlib stream of n bytes is longer.
+pub func:deflate_bound = int64(int64:n) pure never fails { pass (raw cmp_encode_bound(CodecKind.Zlib, n)); };
+
+// The data of a GIF image: its code size, then its blocks with their terminator. A stream with more pixels than `dst`
+// has room for is ErrCompressedSizeMismatch and has filled it. Of a damaged stream, bytes_written are good.
+pub func:lzw_all = ZStep(fixed uint8[]:src, uint8[]:dst) never fails {
+    CompressSession:z = raw cmp_session_new(raw limits_for(dst.len));
+    StepOutcome:r = raw cmp_decode_all(@z, CodecKind.LzwGif, NO_DICT, src, dst);
+    pass ZStep{ status: raw status_of(r.err), bytes_read: r.bytes_read, bytes_written: r.bytes_written,
+                done: (r.status == StepStatus.StreamDone) };
+};

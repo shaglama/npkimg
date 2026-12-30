@@ -38,6 +38,11 @@ name  = "seed"
 stage = "program"
 path  = "src/seed"
 
+[[test]]
+name  = "suites"
+stage = "program"
+path  = "tests"
+
 # Same solver build and deterministic profile as the Nitpick toolchain.
 [verify]
 z3         = true

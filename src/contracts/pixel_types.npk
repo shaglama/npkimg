@@ -1,0 +1,157 @@
+mod:pixel_types;
+
+pub use "./errors.npk".*;
+pub use "./handles.npk".*;
+
+#[derive(Copy, ToString)]
+pub enum:ImgFormat = { Unknown; Netpbm; Tga; Qoi; Bmp; Ico; Cur; Png; Gif; Jpeg; Webp; };
+
+// Colours are sRGB code values, but for RgbaQ16Linear. Alpha is linear coverage.
+#[derive(Copy, ToString)]
+pub enum:PixelFormat = {
+    R8Unorm;         // 1 byte: coverage, or grey
+    Rg8Unorm;        // 2 bytes: grey and alpha
+    Rgb8Srgb;        // 3 bytes
+    Rgba8Srgb;       // 4 bytes, straight alpha
+    Bgra8Srgb;       // 4 bytes, straight alpha
+    Rgba8Premul;     // 4 bytes, each colour byte times alpha: premul_u8
+    Bgra8Premul;     // the same in the order of X11, Wayland and DRM. What npkgui draws
+    Rgba16Unorm;     // 8 bytes: four uint16, straight alpha
+    RgbaQ16Linear;   // 16 bytes: four int32, 65536 is one, linear light times alpha. What the resampler works in
+};
+
+pub func:bytes_per_pixel = int64(PixelFormat:f) pure never fails {
+    pick (f) {
+        (PixelFormat.R8Unorm)       { pass 1i64; },
+        (PixelFormat.Rg8Unorm)      { pass 2i64; },
+        (PixelFormat.Rgb8Srgb)      { pass 3i64; },
+        (PixelFormat.Rgba8Srgb)     { pass 4i64; },
+        (PixelFormat.Bgra8Srgb)     { pass 4i64; },
+        (PixelFormat.Rgba8Premul)   { pass 4i64; },
+        (PixelFormat.Bgra8Premul)   { pass 4i64; },
+        (PixelFormat.Rgba16Unorm)   { pass 8i64; },
+        (PixelFormat.RgbaQ16Linear) { pass 16i64; }
+    }
+};
+
+// The code points of ITU-T H.273.
+#[derive(Copy)]
+pub struct:CicpTag = {
+    uint8:color_primaries;          // 1 = BT.709 and sRGB, 9 = BT.2020, 12 = Display P3
+    uint8:transfer_characteristics; // 1 = BT.709, 8 = linear, 13 = sRGB, 16 = PQ, 18 = HLG
+    uint8:matrix_coefficients;      // 0 = RGB
+    uint8:video_full_range_flag;    // 1 = 0 to 255
+};
+pub fixed CicpTag:CICP_SRGB = CicpTag{
+    color_primaries: 1u8, transfer_characteristics: 13u8, matrix_coefficients: 0u8, video_full_range_flag: 1u8 };
+
+pub fixed uint8:COLOR_NOT_CONVERTED = 1u8;      // `cicp` or the ICC profile says what the pixels are
+pub fixed uint8:COLOR_HAS_ICC       = 2u8;      // image_icc has the profile
+
+// An image in the session. image_pixels has the bytes: `height` rows of `stride_bytes`, the top one first.
+#[derive(Copy)]
+pub struct:ImageSurface = {
+    ImageId:id;                     // NO_IMAGE when there is no such image
+    int32:width;
+    int32:height;
+    int32:stride_bytes;             // a multiple of 16
+    PixelFormat:format;
+    CicpTag:cicp;
+    uint8:exif_orientation;         // 1 to 8: what still has to be done to see it upright. 1 = nothing
+    uint8:color_flags;              // COLOR_...
+    int16:hotspot_x;                // of a cursor, always inside the image
+    int16:hotspot_y;
+    int64:byte_len;                 // stride_bytes * height
+};
+
+// They hold for one call. A session has no limits of its own, but what it holds already counts.
+#[derive(Copy)]
+pub struct:ImageLimits = {
+    int64:max_width;
+    int64:max_height;
+    int64:max_pixels;
+    int64:max_alloc_bytes;          // all that the session holds, and the working memory of the call
+    int64:max_anim_frames;
+    int64:max_ticks;                // about one for each byte read and each pixel written
+};
+
+// An image of 64 megapixels with 4 bytes each would fill the quota alone: ask for a smaller one with
+// `reduce_log2`, or allow more.
+pub fixed ImageLimits:DEFAULT_GUI_IMAGE_LIMITS = ImageLimits{
+    max_width: 16384i64, max_height: 16384i64, max_pixels: 67108864i64,
+    max_alloc_bytes: 268435456i64, max_anim_frames: 65536i64, max_ticks: 1000000000i64 };
+pub fixed ImageLimits:ICON_IMAGE_LIMITS = ImageLimits{
+    max_width: 1024i64, max_height: 1024i64, max_pixels: 1048576i64,
+    max_alloc_bytes: 16777216i64, max_anim_frames: 1i64, max_ticks: 100000000i64 };
+
+pub fixed int64:MAX_SIDE = 268435456i64;        // 2^28. With it no size below can overflow
+
+// Whether an image of this size may be decoded at all. Every codec asks before it allocates.
+pub func:check_dims = ImgStatus(int64:w, int64:h, ImageLimits:lim) pure never fails {
+    if ((w <= 0i64) || (h <= 0i64) || (w > MAX_SIDE) || (h > MAX_SIDE)) { pass ImgStatus.ErrInvalidDimensions; }
+    if ((w > lim.max_width) || (h > lim.max_height)) { pass ImgStatus.ErrInvalidDimensions; }
+    if (w * h > lim.max_pixels) { pass ImgStatus.ErrInvalidDimensions; }
+    pass ImgStatus.Ok;
+};
+
+// For a width that check_dims has seen.
+pub func:stride_of = int64(int64:w, PixelFormat:f) pure never fails {
+    pass ((w * (raw bytes_per_pixel(f)) + 15i64) & -16i64);
+};
+
+#[derive(Copy)]
+pub enum:DitherMode = { None; Bayer4; };
+
+#[derive(Copy, ToString)]
+pub enum:ResampleFilter = { Box; Bilinear; Mitchell; Lanczos3; };
+
+// The image types of the strikes in a font: `sbix` has all three, `CBDT` only Png.
+#[derive(Copy)]
+pub enum:StrikeKind = { Png; Jpeg; Tiff; };
+
+// What probe_image reads from the first bytes of a file.
+#[derive(Copy)]
+pub struct:ImgHeaderInfo = {
+    ImgStatus:status;               // Ok, ErrUnknownFormat, ErrTruncatedHeader, ErrInvalidHeader or ErrInvalidDimensions
+    ImgFormat:format;
+    int32:width;                    // as stored, before it is turned upright
+    int32:height;
+    uint8:bit_depth;                // of each channel, as stored
+    uint8:channels;                 // 1 to 4, as stored. A palette counts as the 3 or 4 that it holds
+    bool:has_alpha;
+    bool:is_animated;
+};
+
+#[derive(Copy)]
+pub struct:DecodeOptions = {
+    PixelFormat:out_format;
+    bool:apply_orientation;         // turn the image as its Exif data says
+    int32:reduce_log2;              // 0 to 3: deliver it at 1/1, 1/2, 1/4 or 1/8 of its size
+    int32:icon_target_px;           // of ICO and CUR: the smallest entry that is at least this wide, or the largest. 0 = the largest
+};
+pub fixed DecodeOptions:DECODE_FOR_GUI = DecodeOptions{
+    out_format: PixelFormat.Bgra8Premul, apply_orientation: true, reduce_log2: 0i32, icon_target_px: 0i32 };
+
+#[derive(Copy)]
+pub struct:DecodeResult = { ImgStatus:status; ImageId:image; uint32:warnings; };
+
+#[derive(Copy)]
+pub struct:EncodeResult = { ImgStatus:status; int64:bytes_written; };
+
+#[derive(Copy)]
+pub struct:AnimInfo = {
+    ImgStatus:status;
+    AnimId:anim;
+    ImageId:canvas;                 // anim_next_frame draws here
+    int32:width;
+    int32:height;
+    int64:frame_count;              // 0 where the file doesn't say, as in every GIF
+    int64:loop_count;               // 0 = forever
+};
+
+#[derive(Copy)]
+pub struct:AnimFrame = {
+    ImgStatus:status;
+    int64:delay_ms;                 // as stored. Browsers show a frame of 10 ms or less for 100
+    bool:is_last;                   // call anim_rewind before the next one
+};

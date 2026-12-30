@@ -1,0 +1,138 @@
+mod:byte_cursor;
+
+// Reading headers, and moving bytes in bulk. This is the only file that writes `=>! wild`.
+
+// A place in the bytes of a file. A read past the end gives 0 and sets `short`, which stays set, so a
+// header is read field by field and asked about once.
+#[derive(Copy)]
+pub struct:Cursor = { int64:pos; bool:short; };
+
+pub func:cursor_at = Cursor(int64:pos) pure never fails { pass Cursor{ pos: pos, short: false }; };
+
+// Moves the cursor over n bytes and says where they begin, or -1 when they aren't there.
+pub func:skip = int64(Cursor->:c, int64:len, int64:n) never fails {
+    if ((c.short) || (c.pos < 0i64) || (n < 0i64) || (n > len) || (c.pos > len - n)) {
+        c.short = true;
+        pass -1i64;
+    }
+    int64:at = c.pos;
+    c.pos = at + n;
+    pass at;
+};
+
+pub func:u8 = int64(Cursor->:c, fixed uint8[]:src) never fails {
+    int64:at = raw skip(c, src.len, 1i64);
+    if (at < 0i64) { pass 0i64; }
+    pass (src[at] => int64);
+};
+
+pub func:le16 = int64(Cursor->:c, fixed uint8[]:src) never fails {
+    int64:a = raw u8(c, src);
+    int64:b = raw u8(c, src);
+    pass (a + b * 256i64);
+};
+
+pub func:be16 = int64(Cursor->:c, fixed uint8[]:src) never fails {
+    int64:a = raw u8(c, src);
+    int64:b = raw u8(c, src);
+    pass (a * 256i64 + b);
+};
+
+pub func:le24 = int64(Cursor->:c, fixed uint8[]:src) never fails {
+    int64:a = raw le16(c, src);
+    int64:b = raw u8(c, src);
+    pass (a + b * 65536i64);
+};
+
+pub func:le32 = int64(Cursor->:c, fixed uint8[]:src) never fails {
+    int64:a = raw le16(c, src);
+    int64:b = raw le16(c, src);
+    pass (a + b * 65536i64);
+};
+
+pub func:be32 = int64(Cursor->:c, fixed uint8[]:src) never fails {
+    int64:a = raw be16(c, src);
+    int64:b = raw be16(c, src);
+    pass (a * 65536i64 + b);
+};
+
+// A 32-bit number in two's complement: 4294967295 is -1.
+pub func:as_i32 = int64(int64:u) pure never fails {
+    pass (is (u >= 2147483648i64) : (u - 4294967296i64) : u);
+};
+
+pub func:starts_with = bool(fixed uint8[]:src, int64:pos, string:text) never fails {
+    int64:n = string_byte_length(text);
+    if ((pos < 0i64) || (n > src.len) || (pos > src.len - n)) { pass false; }
+    fixed uint8[]:want = string_bytes(text);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (src[pos + i] != want[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Below, a range outside its view traps like any other index. A copy between two places of one view
+// may only overlap in move_bytes.
+pub func:copy_bytes = NIL(uint8[]:dst, int64:to_pos, fixed uint8[]:src, int64:from_pos, int64:n) never fails {
+    fixed uint8[]:s = src[from_pos...(from_pos + n)];
+    uint8[]:d = dst[to_pos...(to_pos + n)];
+    discard(mmov(d.ptr =>! wild uint8->, s.ptr =>! wild uint8->, n));
+    pass NIL;
+};
+
+pub func:fill_bytes = NIL(uint8[]:dst, uint8:value) never fails {
+    discard(memset(dst.ptr =>! wild uint8->, value => int64, dst.len));
+    pass NIL;
+};
+
+pub func:load_le64 = uint64(fixed uint8[]:src, int64:pos) never fails {
+    fixed uint8[]:w = src[pos...(pos + 8i64)];
+    uint64:v = 0u64;
+    discard(mmov((@v) =>! wild uint8->, w.ptr =>! wild uint8->, 8i64));
+    pass v;
+};
+
+pub func:load_le32 = uint32(fixed uint8[]:src, int64:pos) never fails {
+    fixed uint8[]:w = src[pos...(pos + 4i64)];
+    uint32:v = 0u32;
+    discard(mmov((@v) =>! wild uint8->, w.ptr =>! wild uint8->, 4i64));
+    pass v;
+};
+
+pub func:store_le32 = NIL(uint8[]:dst, int64:pos, uint32:value) never fails {
+    uint8[]:w = dst[pos...(pos + 4i64)];
+    uint32:v = value;
+    discard(mmov(w.ptr =>! wild uint8->, (@v) =>! wild uint8->, 4i64));
+    pass NIL;
+};
+
+pub func:load_x16 = simd<uint8, 16>(fixed uint8[]:src, int64:pos) never fails {
+    fixed uint8[]:w = src[pos...(pos + 16i64)];
+    simd<uint8, 16>:v = simd(0u8);
+    discard(mmov((@v) =>! wild uint8->, w.ptr =>! wild uint8->, 16i64));
+    pass v;
+};
+
+pub func:store_x16 = NIL(uint8[]:dst, int64:pos, simd<uint8, 16>:value) never fails {
+    uint8[]:w = dst[pos...(pos + 16i64)];
+    simd<uint8, 16>:v = value;
+    discard(mmov(w.ptr =>! wild uint8->, (@v) =>! wild uint8->, 16i64));
+    pass NIL;
+};
+
+// Four pixels of four bytes, each a little-endian word.
+pub func:load_px4 = simd<uint32, 4>(fixed uint8[]:src, int64:pos) never fails {
+    fixed uint8[]:w = src[pos...(pos + 16i64)];
+    simd<uint32, 4>:v = simd(0u32);
+    discard(mmov((@v) =>! wild uint8->, w.ptr =>! wild uint8->, 16i64));
+    pass v;
+};
+
+pub func:store_px4 = NIL(uint8[]:dst, int64:pos, simd<uint32, 4>:value) never fails {
+    uint8[]:w = dst[pos...(pos + 16i64)];
+    simd<uint32, 4>:v = value;
+    discard(mmov(w.ptr =>! wild uint8->, (@v) =>! wild uint8->, 16i64));
+    pass NIL;
+};

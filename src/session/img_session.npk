@@ -1,0 +1,139 @@
+mod:img_session;
+
+// The images a caller holds, and the account of their bytes. A codec never sees the session: it gets a
+// Budget, works in buffers of its own, and the facade adds the finished image here.
+pub use "../contracts/pixel_types.npk".*;
+
+fixed int64:MAX_IMAGES = 1048576i64;                // 2^20 at a time
+fixed int64:LAST_ID = 9223372036853727231i64;       // 2^63 - 1 - 2^20: no number after this one can follow
+fixed int64:MAX_BYTES = 140737488355328i64;         // 2^47, more than a buffer can have
+
+// What one call may still take: memory, and work.
+#[derive(Copy)]
+pub struct:Budget = {
+    sealed int64:held;          // 0 to cap
+    sealed int64:cap;
+    sealed int64:ticks;         // what is left
+};
+
+pub func:budget_new = Budget(int64:held, ImageLimits:lim) pure never fails {
+    int64:cap = is (lim.max_alloc_bytes > MAX_BYTES) : MAX_BYTES : lim.max_alloc_bytes;
+    pass Budget{ held: held, cap: (is (cap < held) : held : cap), ticks: lim.max_ticks };
+};
+
+// Asks for n bytes before they are allocated. Without room it answers false and takes nothing.
+pub func:charge = bool(Budget->:b, int64:n) never fails {
+    if ((n < 0i64) || (n > b.cap - b.held)) { pass false; }
+    b.held = b.held + n;
+    pass true;
+};
+
+pub func:refund = NIL(Budget->:b, int64:n) never fails {
+    if ((n > 0i64) && (n <= b.held)) { b.held = b.held - n; }
+    pass NIL;
+};
+
+pub func:spend = bool(Budget->:b, int64:n) never fails {
+    if ((n < 0i64) || (n > b.ticks)) { b.ticks = 0i64; pass false; }
+    b.ticks = b.ticks - n;
+    pass true;
+};
+
+#[derive(Copy)]
+pub struct:ImageSlot = {
+    ImageSurface:info;          // after a release, info.id is what the slot held last
+    bool:live;
+    int64:next_free;            // the slot that was released before this one, or 0
+};
+
+pub struct:ImgSession = {
+    sealed int64:held;          // bytes of all pixels and profiles
+    sealed int64:first_free;    // or 0
+    // Slot by slot. The first stays empty: it is what every wrong handle finds.
+    sealed List<ImageSlot>:images;
+    List<buffer>:pixels;
+    List<buffer>:icc;
+};
+
+fixed ImageSurface:NO_SURFACE = ImageSurface{
+    id: ImageId{ i: 0i64 }, width: 0i32, height: 0i32, stride_bytes: 0i32, format: PixelFormat.R8Unorm,
+    cicp: CicpTag{ color_primaries: 1u8, transfer_characteristics: 13u8, matrix_coefficients: 0u8, video_full_range_flag: 1u8 },
+    exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: 0i64 };
+
+pub func:session_new = ImgSession() never fails {
+    ImgSession:s = ImgSession{ held: 0i64, first_free: 0i64, images: raw list_init::<ImageSlot>(4i64),
+                               pixels: raw list_init::<buffer>(4i64), icc: raw list_init::<buffer>(4i64) };
+    drop list_push(@s.images, ImageSlot{ info: NO_SURFACE, live: false, next_free: 0i64 });
+    drop list_push(@s.pixels, buffer_new(0i64));
+    drop list_push(@s.icc, buffer_new(0i64));
+    pass s;
+};
+
+pub func:session_budget = Budget(ImgSession->:s, ImageLimits:lim) never fails { pass (raw budget_new(s.held, lim)); };
+
+func:slot_of = int64(ImgSession->:s, ImageId:id) never fails {
+    if (id.i <= 0i64) { pass 0i64; }
+    int64:i = id.i % MAX_IMAGES;
+    if (i >= s.images.count) { pass 0i64; }
+    ImageSlot:slot = s.images[i];
+    pass (is (slot.live && (slot.info.id.i == id.i)) : i : 0i64);
+};
+
+// Takes an image over. `info.byte_len` has to be the length of `pixels`, and the caller has charged both
+// buffers. Only a session that holds a million images answers NO_IMAGE.
+pub func:session_add = ImageId(ImgSession->:s, ImageSurface:info, move buffer:pixels, move buffer:icc) never fails {
+    int64:i = s.first_free;
+    if ((i == 0i64) && (s.images.count >= MAX_IMAGES)) { pass NO_IMAGE; }
+    s.held = s.held + pixels.len + icc.len;
+    ImageSlot:slot = ImageSlot{ info: info, live: true, next_free: 0i64 };
+    if (i > 0i64) {
+        s.first_free = s.images[i].next_free;
+        slot.info.id = ImageId{ i: s.images[i].info.id.i + MAX_IMAGES };
+        s.images[i] = slot;
+        s.pixels[i] = move(pixels);
+        s.icc[i] = move(icc);
+    } else {
+        slot.info.id = ImageId{ i: s.images.count };
+        drop list_push(@s.images, slot);
+        drop list_push(@s.pixels, move(pixels));
+        drop list_push(@s.icc, move(icc));
+    }
+    pass slot.info.id;
+};
+
+// Gives the image's bytes back to the session's quota. A handle that finds nothing is ignored.
+pub func:image_release = NIL(ImgSession->:s, ImageId:id) never fails {
+    int64:i = raw slot_of(s, id);
+    if (i == 0i64) { pass NIL; }
+    s.held = s.held - (s.pixels[i].len + s.icc[i].len);
+    s.pixels[i] = buffer_new(0i64);
+    s.icc[i] = buffer_new(0i64);
+    ImageSlot:slot = s.images[i];
+    slot.live = false;
+    if (id.i <= LAST_ID) {
+        slot.next_free = s.first_free;
+        s.first_free = i;
+    }
+    s.images[i] = slot;
+    pass NIL;
+};
+
+// Without an image it has no size, and its id is NO_IMAGE.
+pub func:image_surface = ImageSurface(ImgSession->:s, ImageId:id) never fails {
+    pass s.images[raw slot_of(s, id)].info;
+};
+
+// The rows of an image, or an empty view. While a local holds it, nothing may change the session: finish with
+// the pixels before the next call that takes it.
+pub func:image_pixels = uint8[](ImgSession->:s, ImageId:id) never fails {
+    int64:i = raw slot_of(s, id);
+    int64:n = s.pixels[i].len;
+    pass s.pixels[i][0i64...n];
+};
+
+// The ICC profile that the file had, or an empty view.
+pub func:image_icc = uint8[](ImgSession->:s, ImageId:id) never fails {
+    int64:i = raw slot_of(s, id);
+    int64:n = s.icc[i].len;
+    pass s.icc[i][0i64...n];
+};

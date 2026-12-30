@@ -1,0 +1,117 @@
+mod:wp03_compress;
+
+// The cases of wp03_compress.py: `inflate` with the most bytes that may come, how many each step gets to read and how
+// many it may write; `deflate` with a level and the same two; `crc` with the length of a piece; `lzw` with the pixels.
+use "../src/contracts/compress_port.npk".*;
+use "../src/contracts/errors.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+func:least = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+
+func:run_inflate = NIL(fixed uint8[]:src, int64:most, int64:piece, int64:room) never fails {
+    buffer:out = buffer_new(most + room);
+    Inflater:f = raw inflate_open(most);
+    int64:at = 0i64;
+    int64:to = 0i64;
+    ZStep:z = ZStep{ status: ImgStatus.Ok, bytes_read: 0i64, bytes_written: 0i64, done: false };
+    int64:left = src.len + most + 4i64;
+    bool:more = true;
+    while (more) decreases left {
+        left = left - 1i64;
+        int64:stop = raw least(at + piece, src.len);
+        z = raw inflate_step(@f, src[at...stop], out[to...(raw least(to + room, most + room))], stop == src.len);
+        at = at + z.bytes_read;
+        to = to + z.bytes_written;
+        more = (z.status == ImgStatus.Ok) && (!z.done) && (left > 0i64);
+    }
+    drop answer(z.status =>! int64, is (z.done) : 1i64 : 0i64, at, to, out[0i64...to]);
+    pass NIL;
+};
+
+func:run_deflate = NIL(fixed uint8[]:src, int64:level, int64:piece, int64:room) never fails {
+    int64:most = raw deflate_bound(src.len);
+    buffer:out = buffer_new(most);
+    Deflater:f = raw deflate_open(level =>! int32);
+    int64:at = 0i64;
+    int64:to = 0i64;
+    ZStep:z = ZStep{ status: ImgStatus.Ok, bytes_read: 0i64, bytes_written: 0i64, done: false };
+    int64:left = src.len + most + 4i64;
+    while ((z.status == ImgStatus.Ok) && (!z.done) && (left > 0i64)) decreases left {
+        left = left - 1i64;
+        int64:stop = raw least(at + piece, src.len);
+        z = raw deflate_step(@f, src[at...stop], out[to...(raw least(to + room, most))], stop == src.len);
+        at = at + z.bytes_read;
+        to = to + z.bytes_written;
+    }
+    drop answer(z.status =>! int64, is (z.done) : 1i64 : 0i64, at, to, out[0i64...to]);
+    pass NIL;
+};
+
+func:run_crc = NIL(fixed uint8[]:src, int64:piece) never fails {
+    uint32:crc = CRC32_INIT;
+    int64:at = 0i64;
+    while (at < src.len) decreases (src.len - at) {
+        int64:stop = raw least(at + piece, src.len);
+        crc = raw crc32_update(crc, src[at...stop]);
+        at = stop;
+    }
+    drop answer(crc => int64, 0i64, 0i64, 0i64, src[0i64...0i64]);
+    pass NIL;
+};
+
+func:run_lzw = NIL(fixed uint8[]:src, int64:pixels) never fails {
+    buffer:out = buffer_new(pixels);
+    ZStep:z = raw lzw_all(src, out[0i64...pixels]);
+    drop answer(z.status =>! int64, is (z.done) : 1i64 : 0i64, z.bytes_read, z.bytes_written, out[0i64...pixels]);
+    pass NIL;
+};
+
+// Any bytes of any length. npkcompress proves the same of its inflater, which would take minutes here.
+pub func:nikos_proof_harness = int32() never fails {
+    buffer:src = buffer_new(64i64);
+    drop veil_bytes(src[0i64...64i64]);
+    buffer:out = buffer_new(100i64);
+    ZStep:c = raw lzw_all(src[0i64...(raw veil_int(10i64, 0i64, 64i64))], out[0i64...100i64]);
+    if (c.status == ImgStatus.ErrQuotaExceeded) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit (raw nikos_proof_harness()); }
+    string:what = raw arg(argv, 1i64);
+    FileBytes:file = raw load_file(raw arg(argv, 2i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        fixed uint8[]:src = file.bytes[c.from...c.to];
+        if (string_equals(what, "inflate"))      { drop run_inflate(src, c.n[0i64], c.n[1i64], c.n[2i64]); }
+        else if (string_equals(what, "deflate")) { drop run_deflate(src, c.n[0i64], c.n[1i64], c.n[2i64]); }
+        else if (string_equals(what, "crc"))     { drop run_crc(src, c.n[0i64]); }
+        else                                     { drop run_lzw(src, c.n[0i64]); }
+        at = c.to;
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

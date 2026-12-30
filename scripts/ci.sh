@@ -47,5 +47,8 @@ if (( has_nikos )); then
 else
     step "Phase-0 seed (AT-IMG-01), without NIKOS" bash scripts/verify_seed.sh
 fi
+step "WP-01 session, handles and quota (AT-IMG-02)" python3 -B tests/wp01_session.py
+step "WP-02 formats, limits and byte helpers" python3 -B tests/wp02_contracts.py
+step "WP-03 npkcompress through one file (AT-IMG-04, AT-IMG-23)" python3 -B tests/wp03_compress.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

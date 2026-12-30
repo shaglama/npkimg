@@ -1,0 +1,9 @@
+mod:handles;
+
+// What a caller holds of things that live in an ImgSession. 0 stands for none. A handle is used once:
+// after image_release or anim_close no other thing ever gets the same number, so an old one finds nothing.
+#[derive(Copy)] pub struct:ImageId = { int64:i; };
+#[derive(Copy)] pub struct:AnimId  = { int64:i; };
+
+pub fixed ImageId:NO_IMAGE = ImageId{ i: 0i64 };
+pub fixed AnimId:NO_ANIM   = AnimId{ i: 0i64 };

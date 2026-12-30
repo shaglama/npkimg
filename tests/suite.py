@@ -4,7 +4,9 @@ decoders. `python3 tests/suite.py --references` puts those into ~/.cache/npkimg 
 from concurrent.futures import ThreadPoolExecutor
 import atexit
 from pathlib import Path
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,18 @@ SCRIPTS = ROOT / "scripts"
 CACHE = Path.home() / ".cache/npkimg"
 LEVELS = "O0", "O2"
 PACKAGES = "libjpeg-turbo-progs", "webp"
+
+
+
+def enum(name: str, source: str) -> list[str]:
+    """The variants of an enum of the library, in the order of their numbers."""
+    body = re.search(rf"enum:{name} = {{(.*?)}};", (ROOT / "src" / source).read_text(), re.S)[1]
+    return re.findall(r"(\w+);", re.sub("//.*", "", body))
+
+
+STATUS = enum("ImgStatus", "contracts/errors.npk")
+FORMATS = enum("ImgFormat", "contracts/pixel_types.npk")
+PIXELS = enum("PixelFormat", "contracts/pixel_types.npk")
 
 for modules in CACHE.glob(f"venv/lib/python3.{sys.version_info.minor}/site-packages"):
     sys.path.insert(0, str(modules))
@@ -44,9 +58,26 @@ class Program:
         assert plain == fast, f"{self.prefix.name} {args}: -O0 and -O2 differ"
         return fast
 
-    def prove(self, *entries: str, traps: str | None = None) -> None:
-        """Every check that NIKOS makes on what these functions reach is proven. Without names: nikos_proof_harness."""
-        extra = ["--traps", traps] if traps is not None else []
+    def batch(self, what: str, cases: list[tuple], both: bool = False) -> list[tuple]:
+        """Runs many cases in one process (tests/batch.npk). A case is up to six integers and then bytes, an answer is
+        four integers and then bytes."""
+        with tempfile.NamedTemporaryFile(dir=self.folder) as file:
+            for *numbers, data in cases:
+                file.write(struct.pack("<7q", len(data), *numbers, *[0] * (6 - len(numbers))) + data)
+            file.flush()
+            out = self.both(what, file.name) if both else self.run(what, file.name)
+        answers, at = [], 0
+        while at < len(out):
+            size, *numbers = struct.unpack_from("<5q", out, at)
+            answers.append((*numbers, out[at + 40:at + 40 + size]))
+            at += 40 + size
+        assert at == len(out) and len(answers) == len(cases), f"{what}: {len(answers)} answers to {len(cases)} cases"
+        return answers
+
+    def prove(self, *entries: str, traps: str | None = None, domains: str = "") -> None:
+        """Every check that NIKOS makes on what these functions reach is proven. Without names: nikos_proof_harness.
+        `domains="interval"` leaves out the manifest's domain, which takes long on large functions."""
+        extra = (["--traps", traps] if traps is not None else []) + (["--domains", domains] if domains else [])
         def one(entry: str) -> str:
             command = [SCRIPTS / "verify_nikos.sh", *extra, self.ir]
             if entry:

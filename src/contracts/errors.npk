@@ -1,0 +1,51 @@
+mod:errors;
+
+// How a call ended. A damaged file is one of these and never a trap.
+#[derive(Copy, ToString)]
+pub enum:ImgStatus = {
+    Ok;
+
+    // The caller's
+    ErrInvalidArgument;             // a handle, size, stride or option that makes no sense
+    ErrOutputTooSmall;              // the buffer given has no room for the result
+    ErrInvalidDimensions;           // the image has no pixels, or more than the limits allow
+    ErrQuotaExceeded;               // decoding would hold more than max_alloc_bytes
+    ErrTickBudgetExceeded;          // decoding took more than max_ticks
+    ErrTooManyFrames;               // more than max_anim_frames
+
+    // Any format
+    ErrUnknownFormat;               // no format has this beginning
+    ErrUnsupportedFormat;           // a known kind that this library doesn't read or write
+    ErrTruncatedHeader;             // the bytes end before the size of the image is known
+    ErrInvalidHeader;               // a header field has a value that the format forbids
+    ErrTruncatedData;
+    ErrCorruptData;
+    ErrInvalidPalette;
+    ErrInvalidHuffmanTable;         // of JPEG and WebP: more or fewer codes than fit
+    ErrFrameOutsideCanvas;
+
+    // PNG
+    ErrInvalidPngColorBitDepth;
+    ErrInvalidPngFilter;
+    ErrPngChunkOrder;               // also a chunk that may come only once, and comes again
+    ErrPngChecksum;                 // of a chunk that decoding can't do without
+    ErrCompressedSizeMismatch;      // the data inflates to another size than the header says
+
+    // JPEG
+    ErrUnsupportedJpegPrecision;    // 12 bits
+    ErrUnsupportedJpegArithmeticOrLossless;
+    ErrInvalidQuantTable;
+    ErrTooManyScans;
+
+    // WebP
+    ErrNotAKeyframe;
+};
+
+// What a result says about an image that was decoded all the same: bits of `warnings`.
+pub fixed uint32:WARN_COLOR_NOT_CONVERTED = 1u32;   // the file declares a colour space that isn't sRGB, and its pixels are as stored
+pub fixed uint32:WARN_CHUNK_DROPPED       = 2u32;   // metadata that is damaged, too long or in the wrong place
+pub fixed uint32:WARN_MISSING_DATA        = 4u32;   // the image ends early, and the rest of it is blank
+pub fixed uint32:WARN_TRAILING_DATA       = 8u32;   // compressed data goes on after the last pixel
+pub fixed uint32:WARN_BAD_INDEX           = 16u32;  // a pixel names a colour that its palette doesn't have
+pub fixed uint32:WARN_HOTSPOT_CLAMPED     = 32u32;  // a cursor's hotspot was outside the image, and is (0, 0) now
+pub fixed uint32:WARN_ANIMATION_IGNORED   = 64u32;  // the animation in the file is damaged, and this is its still image

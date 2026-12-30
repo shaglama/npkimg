@@ -1,0 +1,131 @@
+mod:wp01_session;
+
+use "../src/session/img_session.npk".*;
+use "./veil.npk".*;
+
+func:limits = ImageLimits(int64:bytes, int64:ticks) pure never fails {
+    ImageLimits:l = DEFAULT_GUI_IMAGE_LIMITS;
+    l.max_alloc_bytes = bytes;
+    l.max_ticks = ticks;
+    pass l;
+};
+
+func:surface = ImageSurface(int32:w, int32:h, int64:bytes) pure never fails {
+    pass ImageSurface{ id: NO_IMAGE, width: w, height: h, stride_bytes: 16i32, format: PixelFormat.Rgba8Srgb, cicp: CICP_SRGB,
+                       exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: bytes };
+};
+
+func:put = ImageId(ImgSession->:s, int64:bytes, int64:icc, uint8:mark) never fails {
+    buffer:b = buffer_new(bytes);
+    if (bytes > 0i64) { b[0i64] = mark; }
+    pass (raw session_add(s, raw surface(1i32, 1i32, bytes), move(b), buffer_new(icc)));
+};
+
+func:budget_test = int32() never fails {
+    Budget:b = raw budget_new(100i64, raw limits(1000i64, 50i64));
+    if (!(raw charge(@b, 900i64)) || (raw charge(@b, 1i64)) || (b.held != 1000i64)) { pass 1i32; }
+    drop refund(@b, 300i64);
+    if ((b.held != 700i64) || (raw charge(@b, 301i64)) || (raw charge(@b, -1i64)) || (!(raw charge(@b, 300i64)))) { pass 2i32; }
+    if (!(raw spend(@b, 50i64)) || (raw spend(@b, 1i64)) || (!(raw spend(@b, 0i64)))) { pass 3i32; }
+    // A session that already holds more than this call allows: nothing fits, and nothing overflows.
+    b = raw budget_new(5000i64, raw limits(1000i64, 50i64));
+    if ((raw charge(@b, 1i64)) || (!(raw charge(@b, 0i64)))) { pass 4i32; }
+    // 65535 x 65535 x 4 under the default limits
+    b = raw budget_new(0i64, DEFAULT_GUI_IMAGE_LIMITS);
+    if ((raw charge(@b, 65535i64 * 65535i64 * 4i64)) || (b.held != 0i64)) { pass 5i32; }
+    if ((raw check_dims(65535i64, 65535i64, DEFAULT_GUI_IMAGE_LIMITS)) != ImgStatus.ErrInvalidDimensions) { pass 6i32; }
+    if ((raw check_dims(16384i64, 4096i64, DEFAULT_GUI_IMAGE_LIMITS)) != ImgStatus.Ok) { pass 7i32; }
+    if ((raw check_dims(16384i64, 4097i64, DEFAULT_GUI_IMAGE_LIMITS)) != ImgStatus.ErrInvalidDimensions) { pass 8i32; }
+    ImageLimits:all = ImageLimits{ max_width: 9223372036854775807i64, max_height: 9223372036854775807i64, max_pixels: 9223372036854775807i64,
+                                   max_alloc_bytes: 9223372036854775807i64, max_anim_frames: 1i64, max_ticks: 1i64 };
+    if ((raw check_dims(MAX_SIDE, MAX_SIDE, all)) != ImgStatus.Ok) { pass 9i32; }
+    if ((raw check_dims(MAX_SIDE + 1i64, 1i64, all)) != ImgStatus.ErrInvalidDimensions) { pass 10i32; }
+    if ((raw check_dims(1i64, 0i64, all)) != ImgStatus.ErrInvalidDimensions) { pass 11i32; }
+    if ((raw stride_of(MAX_SIDE, PixelFormat.RgbaQ16Linear)) != MAX_SIDE * 16i64) { pass 12i32; }
+    if (((raw stride_of(5i64, PixelFormat.Rgb8Srgb)) != 16i64) || ((raw stride_of(6i64, PixelFormat.Rgb8Srgb)) != 32i64)) { pass 13i32; }
+    pass 0i32;
+};
+
+func:session_test = int32() never fails {
+    ImgSession:s = raw session_new();
+    ImageId:a = raw put(@s, 100i64, 7i64, 11u8);
+    ImageId:b = raw put(@s, 50i64, 0i64, 22u8);
+    ImageId:c = raw put(@s, 0i64, 0i64, 0u8);
+    if ((a.i != 1i64) || (b.i != 2i64) || (c.i != 3i64) || (s.held != 157i64)) { pass 21i32; }
+    if ((raw image_pixels(@s, a)).len != 100i64) { pass 22i32; }
+    if ((raw image_pixels(@s, b))[0i64] != 22u8) { pass 23i32; }
+    if ((raw image_icc(@s, a)).len != 7i64) { pass 24i32; }
+    if ((raw image_surface(@s, b)).id.i != 2i64) { pass 25i32; }
+    drop image_release(@s, a);
+    drop image_release(@s, a);
+    drop image_release(@s, c);
+    if (s.held != 50i64) { pass 26i32; }
+    if (((raw image_pixels(@s, a)).len != 0i64) || ((raw image_surface(@s, a)).id.i != 0i64)) { pass 27i32; }
+    // The places of c and a are used again, and the old handles find nothing in them.
+    ImageId:d = raw put(@s, 10i64, 0i64, 33u8);
+    ImageId:e = raw put(@s, 20i64, 0i64, 44u8);
+    ImageId:f = raw put(@s, 30i64, 0i64, 55u8);
+    if ((d.i != 1048579i64) || (e.i != 1048577i64) || (f.i != 4i64) || (s.images.count != 5i64)) { pass 28i32; }
+    if (((raw image_pixels(@s, a)).len != 0i64) || ((raw image_pixels(@s, c)).len != 0i64)) { pass 29i32; }
+    if ((raw image_pixels(@s, e))[0i64] != 44u8) { pass 30i32; }
+    int64[6]:wrong = [0i64, -1i64, 5i64, 1048576i64, 9223372036854775807i64, 2097153i64];
+    int64:i = 0i64;
+    while (i < 6i64) decreases (6i64 - i) {
+        ImageId:w = ImageId{ i: wrong[i] };
+        if (((raw image_pixels(@s, w)).len != 0i64) || ((raw image_surface(@s, w)).id.i != 0i64)) { pass 31i32; }
+        drop image_release(@s, w);
+        i = i + 1i64;
+    }
+    drop image_release(@s, b);
+    drop image_release(@s, d);
+    drop image_release(@s, e);
+    drop image_release(@s, f);
+    if (s.held != 0i64) { pass 32i32; }
+    pass 0i32;
+};
+
+// NIKOS follows one image at a time through the session. The requests for memory are any.
+pub func:nikos_proof_harness = int32() never fails {
+    Budget:b = raw budget_new(raw veil_int(100i64, 0i64, 5000i64), raw limits(raw veil_int(1000i64, -1i64, 5000i64), 50i64));
+    int64:n = raw veil_int(300i64, -1i64, 5000i64);
+    if (raw charge(@b, n)) { drop refund(@b, n); }
+    if (b.held > b.cap) { pass 41i32; }
+
+    ImgSession:s = raw session_new();
+    ImageId:a = raw put(@s, 100i64, 7i64, 11u8);
+    if (((raw image_pixels(@s, a)).len + (raw image_icc(@s, a)).len + ((raw image_surface(@s, a)).width => int64)) != 108i64) { pass 42i32; }
+    drop image_release(@s, a);
+    if ((raw image_pixels(@s, a)).len != 0i64) { pass 43i32; }
+    ImageId:c = raw put(@s, 60i64, 0i64, 12u8);
+    if (((raw image_pixels(@s, c)).len != 60i64) || (s.held != 60i64)) { pass 44i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r = raw budget_test();
+    if (r != 0i32) { exit r; }
+    r = raw session_test();
+    if (r != 0i32) { exit r; }
+    exit (raw nikos_proof_harness());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

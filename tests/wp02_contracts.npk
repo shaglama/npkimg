@@ -1,0 +1,119 @@
+mod:wp02_contracts;
+
+use "../src/contracts/pixel_types.npk".*;
+use "../src/session/byte_cursor.npk".*;
+use "./veil.npk".*;
+
+func:bytes_test = int32() never fails {
+    uint8[24]:b = [1u8, 2u8, 3u8, 4u8, 255u8, 254u8, 253u8, 252u8, 128u8, 0u8, 0u8, 0u8, 80u8, 75u8, 3u8, 4u8,
+                   16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8];
+    uint8[]:s = b[0i64...24i64];
+    Cursor:c = raw cursor_at(0i64);
+    if ((raw le16(@c, s)) != 513i64) { pass 1i32; }
+    if ((raw be16(@c, s)) != 772i64) { pass 2i32; }
+    if ((raw le32(@c, s)) != 4244504319i64) { pass 3i32; }
+    if ((raw be32(@c, s)) != 2147483648i64) { pass 4i32; }
+    if ((raw le24(@c, s)) != 215888i64) { pass 5i32; }
+    if ((raw u8(@c, s)) != 4i64) { pass 6i32; }
+    if ((c.short) || (c.pos != 16i64)) { pass 7i32; }
+    if (((raw skip(@c, s.len, 7i64)) != 16i64) || ((raw le16(@c, s)) != 23i64) || (!c.short)) { pass 8i32; }
+    if (((raw u8(@c, s)) != 0i64) || ((raw skip(@c, s.len, 0i64)) != -1i64)) { pass 9i32; }     // it stays short
+    c = raw cursor_at(24i64);
+    if (((raw skip(@c, s.len, 0i64)) != 24i64) || (c.short)) { pass 10i32; }
+    int64[4]:off = [-1i64, 25i64, 9223372036854775807i64, -9223372036854775807i64];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        c = raw cursor_at(off[i]);
+        if (((raw be32(@c, s)) != 0i64) || (!c.short)) { pass 11i32; }
+        c = raw cursor_at(3i64);
+        if ((i != 1i64) && (((raw skip(@c, s.len, off[i])) != -1i64) || (!c.short))) { pass 12i32; }
+        if (raw starts_with(s, off[i], "PK")) { pass 13i32; }
+        i = i + 1i64;
+    }
+    if (((raw as_i32(4294967295i64)) != -1i64) || ((raw as_i32(2147483648i64)) != -2147483648i64) || ((raw as_i32(7i64)) != 7i64)) { pass 14i32; }
+    if ((!(raw starts_with(s, 12i64, "PK"))) || (raw starts_with(s, 11i64, "PK")) || (raw starts_with(s, 23i64, "PK"))) { pass 15i32; }
+    if ((!(raw starts_with(s, 24i64, ""))) || (raw starts_with(s, 0i64, "a string that is longer than all there is"))) { pass 16i32; }
+
+    if (((raw load_le64(s, 1i64)) != ((2164063742u64 << 32u64) | 4278452994u64)) || ((raw load_le32(s, 5i64)) != 2164063742u32)) { pass 17i32; }
+    buffer:d = buffer_new(40i64);
+    uint8[]:o = d[0i64...40i64];
+    drop fill_bytes(o, 7u8);
+    drop copy_bytes(o, 3i64, s, 8i64, 16i64);
+    if ((o[2i64] != 7u8) || (o[3i64] != 128u8) || (o[18i64] != 23u8) || (o[19i64] != 7u8)) { pass 18i32; }
+    drop copy_bytes(o, 4i64, o, 3i64, 16i64);
+    if ((o[3i64] != 128u8) || (o[4i64] != 128u8) || (o[19i64] != 23u8)) { pass 19i32; }
+    drop copy_bytes(o, 40i64, s, 24i64, 0i64);
+    drop store_le32(o, 33i64, 67305985u32);
+    if ((o[33i64] != 1u8) || (o[36i64] != 4u8) || (o[32i64] != 7u8) || (o[37i64] != 7u8)) { pass 20i32; }
+    drop store_x16(o, 1i64, (raw load_x16(s, 8i64)) +% (simd(1u8)));
+    if ((o[1i64] != 129u8) || (o[16i64] != 24u8) || (o[0i64] != 7u8)) { pass 21i32; }
+    drop store_px4(o, 5i64, (raw load_px4(s, 0i64)) >> (simd(8u32)));
+    if ((o[5i64] != 2u8) || (o[8i64] != 0u8) || (o[9i64] != 254u8) || (o[12i64] != 0u8)) { pass 22i32; }
+    pass 0i32;
+};
+
+func:sizes_test = int32() never fails {
+    PixelFormat[9]:all = [PixelFormat.R8Unorm, PixelFormat.Rg8Unorm, PixelFormat.Rgb8Srgb, PixelFormat.Rgba8Srgb, PixelFormat.Bgra8Srgb,
+                          PixelFormat.Rgba8Premul, PixelFormat.Bgra8Premul, PixelFormat.Rgba16Unorm, PixelFormat.RgbaQ16Linear];
+    int64[9]:want = [1i64, 2i64, 3i64, 4i64, 4i64, 4i64, 4i64, 8i64, 16i64];
+    int64:i = 0i64;
+    while (i < 9i64) decreases (9i64 - i) {
+        if ((raw bytes_per_pixel(all[i])) != want[i]) { pass 30i32; }
+        int64:w = 1i64;
+        while (w < 100i64) decreases (100i64 - w) {
+            int64:stride = raw stride_of(w, all[i]);
+            if ((stride % 16i64 != 0i64) || (stride < w * want[i]) || (stride >= w * want[i] + 16i64)) { pass 31i32; }
+            w = w + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass 0i32;
+};
+
+// Reading a header of any bytes, from any place in them, to any length.
+pub func:nikos_proof_harness = int32() never fails {
+    buffer:b = buffer_new(64i64);
+    drop veil_bytes(b[0i64...64i64]);
+    int64:n = raw veil_int(64i64, 0i64, 64i64);
+    Cursor:c = raw cursor_at(raw veil_int(3i64, -9i64, 99i64));
+    int64:sum = (raw le16(@c, b[0i64...n])) + (raw be16(@c, b[0i64...n])) + (raw le24(@c, b[0i64...n]))
+                + (raw le32(@c, b[0i64...n])) + (raw be32(@c, b[0i64...n])) + (raw u8(@c, b[0i64...n]));
+    int64:step = raw veil_int(5i64, -9i64, 99i64);
+    int64:at = raw skip(@c, n, step);
+    if (at >= 0i64) {
+        int64:i = 0i64;
+        while (i < step) decreases (step - i) { sum = sum + (b[at + i] => int64); i = i + 1i64; }
+    }
+    if (raw starts_with(b[0i64...n], raw veil_int(1i64, -9i64, 99i64), "RIFF")) { sum = sum + 1i64; }
+    if (sum < 0i64) { pass 40i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r = raw bytes_test();
+    if (r != 0i32) { exit r; }
+    r = raw sizes_test();
+    if (r != 0i32) { exit r; }
+    exit (raw nikos_proof_harness());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
