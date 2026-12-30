@@ -189,6 +189,16 @@ pub func:encode_qoi      = EncodeResult(ImgSession->:s, ImageId:id, uint8[]:dst)
 pub func:resample        = DecodeResult(ImgSession->:s, ImageId:src, int32:w, int32:h, ResampleFilter:f, ImageLimits:lim, PixelFormat:out_format) never fails;
 pub func:mip_levels      = int64(int32:w, int32:h) never fails;                         // down to a single pixel
 pub func:mip_level       = DecodeResult(ImgSession->:s, ImageId:src, int64:level, ImageLimits:lim, PixelFormat:out_format) never fails;   // areas of the image itself, not of the level before
+pub func:image_crop      = DecodeResult(ImgSession->:s, ImageId:src, Area:a, ImageLimits:lim) never fails;
+pub func:image_turn      = DecodeResult(ImgSession->:s, ImageId:src, int64:turn, ImageLimits:lim) never fails;    // undoes an Exif orientation
+
+// PORT-IMG-11, src/ops/transform_blit.npk: between buffers of the caller. A Raster says how an image lies in one: w, h, stride, format.
+// What lies outside of either image is not drawn; false means that formats or lengths don't fit, and that nothing was drawn.
+pub func:raster_of       = Raster(ImageSurface:info) never fails;
+pub func:blit            = bool(uint8[]:dst, Raster:d, int64:x, int64:y, fixed uint8[]:src, Raster:s, Area:from, BlitMode:mode) never fails;        // Copy or Over
+pub func:blit_with_border = bool(uint8[]:dst, Raster:d, int64:x, int64:y, fixed uint8[]:src, Raster:s, int64:border, BorderFill:fill) never fails; // Clear or Extrude
+pub func:blit_nine       = bool(uint8[]:dst, Raster:d, Area:to, fixed uint8[]:src, Raster:s, Area:from, Insets:e, BlitMode:mode) never fails;
+pub func:blit_turned     = bool(uint8[]:dst, Raster:d, fixed uint8[]:src, Raster:s, int64:turn) never fails;
 
 // PORT-IMG-12, src/ops/atlas_packer.npk: geometry only; the caller owns the page pixels.
 // The packer is a value that the caller owns; it needs no session.
@@ -409,6 +419,10 @@ pub func:lzw_all      = ZStep(fixed uint8[]:src, uint8[]:dst) never fails;      
   - The tap table of an axis has `dst_len * (taps + 1)` entries of `int32` and is charged to the quota. A weight is a function of the exact distance, a fraction with the denominator `2 * max(src_len, dst_len)`, so nothing drifts at any size (`src_pos = (dst_i + 0.5) * src_len / dst_len - 0.5` needs no rounding), and both ends of an axis get mirrored weights to the last bit. Taps that fall outside the image use the edge sample (clamp), and their weights stay in the normalisation. The Lanczos kernel is a table (`tools/gen_lanczos_lut.py`), the others are polynomials.
   - Intermediate memory is one strip of `dst_w x (vertical taps)` pixels of `RgbaQ16Linear` kept as a ring, and a few single rows; never a `16 B/px` copy of the image.
   - **Reduced-size decoding (`DecodeOptions.reduce_log2`)**: for `reduce_log2 = k > 0` the facade asks the codec for rows in strips (PNG non-interlaced and baseline JPEG produce them as they decode; other paths produce the full image first) and averages `2^k x 2^k` blocks in linear light into a surface of `ceil(w / 2^k) x ceil(h / 2^k)`. The full-size 4-byte surface is never allocated on the strip paths, which is what lets a `48 MP` photograph open under the default quota at `1/2` or `1/4` size. Progressive JPEG still needs its coefficient blocks (`2` bytes per sample). The limit check runs on the stored size against `max_width`, `max_height` and `max_pixels`, and on the reduced size against `max_alloc_bytes`. This is the thumbnail path for `npkdocview` and the IDE's image preview; a DCT-domain scaled IDCT would be faster and is a later optimisation behind the same option.
+- **Drawing without a change of size (`src/ops/transform_blit.npk`)**:
+  - `Over` is `out = src + premul_u8(dst, 255 - src_a)` on each encoded channel of a premultiplied format, four pixels at a time: the rule of the whole stack.
+  - A 9-slice frame keeps the size of its corners, stretches its edges along one axis and the middle along both, with the nearest pixel, so that lines stay sharp. A target smaller than the corners shrinks these in proportion, as CSS does. Borders of atlas slots and frames share one loop, which draws by a table of columns and one of rows.
+  - Turned images are written in tiles of `64` columns, because each row of the source is a column of the result.
 - **Deterministic Guillotine + Shelf Atlas Packer (`src/ops/atlas_packer.npk`)**:
   - Packs `npkgui` icons and `npktext-shape` color/rasterized glyph bitmaps into `AtlasPage` surfaces (e.g., `1024x1024` or `2048x2048` `Bgra8Premul` or `R8Unorm`).
   - The packer is geometry only: it hands out rectangles on a page of a given size and never touches pixels, so the same code serves the CPU atlas of `npkrender-fb` and the GPU atlas of `npkrender-scene`. Signatures are in section 3.3.

@@ -1,0 +1,253 @@
+mod:transform_blit;
+
+// Pixels from one buffer to another, without a change of their colours: parts of images, blending, borders of atlas slots, frames whose
+// corners keep their size, and turned images. The buffers belong to the caller. A place or an area may lie outside of them: that part isn't drawn.
+use "../session/img_session.npk".*;
+use "../session/byte_cursor.npk".*;
+use "../session/row_sink.npk".{Route, route_of};
+pub use "../session/anim_canvas.npk".{Area};
+
+// How the rows of an image lie in a buffer, `stride` bytes apart.
+#[derive(Copy)]
+pub struct:Raster = { int64:w; int64:h; int64:stride; PixelFormat:format; };
+
+pub func:raster_of = Raster(ImageSurface:info) pure never fails {
+    pass Raster{ w: info.width => int64, h: info.height => int64, stride: info.stride_bytes => int64, format: info.format };
+};
+
+#[derive(Copy)]
+pub enum:BlitMode = {
+    Copy;
+    Over;               // src + dst * (1 - alpha of src), for the two premultiplied formats
+};
+
+#[derive(Copy)]
+pub enum:BorderFill = {
+    Clear;              // for glyphs
+    Extrude;            // the pixels at the edge again, for images that are drawn with a filter
+};
+
+// The parts of a frame that aren't stretched
+#[derive(Copy)]
+pub struct:Insets = { int64:left; int64:top; int64:right; int64:bottom; };
+
+fixed int64:FAR = 268435456i64;         // 2^28: no place that is further out can touch an image
+
+func:fits = bool(int64:bytes, Raster:r) never fails {
+    if ((r.w < 1i64) || (r.h < 1i64) || (r.w > MAX_SIDE) || (r.h > MAX_SIDE) || (r.stride > 2147483647i64)) { pass false; }
+    int64:used = r.w * (raw bytes_per_pixel(r.format));
+    pass ((r.stride >= used) && (bytes >= r.stride * (r.h - 1i64) + used));
+};
+
+func:drawable = bool(int64:dst_len, Raster:d, int64:src_len, Raster:s, BlitMode:mode) never fails {
+    if ((d.format != s.format) || (!(raw fits(dst_len, d))) || (!(raw fits(src_len, s)))) { pass false; }
+    pass ((mode == BlitMode.Copy) || (d.format == PixelFormat.Bgra8Premul) || (d.format == PixelFormat.Rgba8Premul));
+};
+
+// --- Blending --------------------------------------------------------------
+
+// src + premul_u8(dst, 255 - alpha) for each channel of a pixel. A colour above its alpha, which no pixel should have, spoils that pixel only.
+pub func:over_px = uint32(uint32:s, uint32:d) pure never fails {
+    uint32:k = 255u32 -% (s >> 24u32);
+    uint32:rb = (d & 16711935u32) *% k +% 8388736u32;
+    rb = ((rb +% ((rb >> 8u32) & 16711935u32)) >> 8u32) & 16711935u32;
+    uint32:ga = ((d >> 8u32) & 16711935u32) *% k +% 8388736u32;
+    ga = (ga +% ((ga >> 8u32) & 16711935u32)) & 4278255360u32;
+    pass (s +% (rb | ga));
+};
+
+func:over_x4 = simd<uint32, 4>(simd<uint32, 4>:s, simd<uint32, 4>:d) pure never fails {
+    simd<uint32, 4>:k = simd(255u32) -% (s >> simd(24u32));
+    simd<uint32, 4>:rb = (d & simd(16711935u32)) *% k +% simd(8388736u32);
+    rb = ((rb +% ((rb >> simd(8u32)) & simd(16711935u32))) >> simd(8u32)) & simd(16711935u32);
+    simd<uint32, 4>:ga = ((d >> simd(8u32)) & simd(16711935u32)) *% k +% simd(8388736u32);
+    ga = (ga +% ((ga >> simd(8u32)) & simd(16711935u32))) & simd(4278255360u32);
+    pass (s +% (rb | ga));
+};
+
+// A row of n premultiplied pixels over another.
+pub func:over_row = NIL(uint8[]:dst, fixed uint8[]:src, int64:n) never fails {
+    int64:i = 0i64;
+    while (n - i >= 4i64) decreases (n - i) {
+        drop store_px4(dst, i * 4i64, raw over_x4(raw load_px4(src, i * 4i64), raw load_px4(dst, i * 4i64)));
+        i = i + 4i64;
+    }
+    while (i < n) decreases (n - i) {
+        drop store_le32(dst, i * 4i64, raw over_px(raw load_le32(src, i * 4i64), raw load_le32(dst, i * 4i64)));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Parts of images -------------------------------------------------------
+
+// Along one axis: n pixels from place `from` of the source to place `to`.
+#[derive(Copy)]
+struct:Span = { int64:from; int64:to; int64:n; };
+
+func:clip = Span(int64:from, int64:to, int64:n, int64:src_n, int64:dst_n) never fails {
+    if ((from < 0i64 - FAR) || (to < 0i64 - FAR) || (from > FAR) || (to > FAR) || (n < 1i64)) { pass Span{ from: 0i64, to: 0i64, n: 0i64 }; }
+    int64:skip = is (from < 0i64) : (0i64 - from) : 0i64;
+    if (skip < 0i64 - to) { skip = 0i64 - to; }
+    Span:p = Span{ from: from + skip, to: to + skip, n: (is (n > FAR) : FAR : n) - skip };
+    bool:both = (p.from >= 0i64) && (p.from < src_n) && (p.to >= 0i64) && (p.to < dst_n);
+    if (p.n > src_n - p.from) { p.n = src_n - p.from; }
+    if (p.n > dst_n - p.to) { p.n = dst_n - p.to; }
+    if ((!both) || (p.n < 1i64)) { pass Span{ from: 0i64, to: 0i64, n: 0i64 }; }
+    pass p;
+};
+
+// Draws the part `from` of an image with its upper left corner at (x, y). False, with nothing drawn, when the formats differ or can't be
+// blended, or when a buffer is too short for its raster.
+pub func:blit = bool(uint8[]:dst, Raster:d, int64:x, int64:y, fixed uint8[]:src, Raster:s, Area:from, BlitMode:mode) never fails {
+    if (!(raw drawable(dst.len, d, src.len, s, mode))) { pass false; }
+    Span:h = raw clip(from.x, x, from.w, s.w, d.w);
+    Span:v = raw clip(from.y, y, from.h, s.h, d.h);
+    if (h.n == 0i64) { pass true; }
+    int64:bpp = raw bytes_per_pixel(d.format);
+    int64:bytes = h.n * bpp;
+    int64:i = 0i64;
+    while (i < v.n) decreases (v.n - i) {
+        int64:to = (v.to + i) * d.stride + h.to * bpp;
+        int64:at = (v.from + i) * s.stride + h.from * bpp;
+        if (mode == BlitMode.Over) { drop over_row(dst[to...(to + bytes)], src[at...(at + bytes)], h.n); }
+        else { drop copy_bytes(dst, to, src, at, bytes); }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// --- Places by table -------------------------------------------------------
+
+// Draws a pixel for each pair of a column and a row, which name a pixel of the source or, with -1, nothing.
+func:draw_mapped = NIL(uint8[]:dst, Raster:d, int64:x, int64:y, fixed uint8[]:src, Raster:s, fixed int32[]:columns, fixed int32[]:rows, BlitMode:mode) never fails {
+    int64:bpp = raw bytes_per_pixel(d.format);
+    int64:j = 0i64;
+    while (j < rows.len) decreases (rows.len - j) {
+        int64:to_y = y + j;
+        int64:from_y = rows[j] => int64;
+        if ((to_y >= 0i64) && (to_y < d.h) && (from_y < s.h)) {
+            int64:i = 0i64;
+            while (i < columns.len) decreases (columns.len - i) {
+                int64:to_x = x + i;
+                int64:from_x = columns[i] => int64;
+                if ((to_x >= 0i64) && (to_x < d.w) && (from_x < s.w)) {
+                    int64:to = to_y * d.stride + to_x * bpp;
+                    if ((from_x < 0i64) || (from_y < 0i64)) { drop fill_bytes(dst[to...(to + bpp)], 0u8); }
+                    else if (bpp == 4i64) {
+                        uint32:p = raw load_le32(src, from_y * s.stride + from_x * 4i64);
+                        if (mode == BlitMode.Over) { p = raw over_px(p, raw load_le32(dst, to)); }
+                        drop store_le32(dst, to, p);
+                    } else { drop copy_bytes(dst, to, src, from_y * s.stride + from_x * bpp, bpp); }
+                }
+                i = i + 1i64;
+            }
+        }
+        j = j + 1i64;
+    }
+    pass NIL;
+};
+
+func:border_map = NIL(int32[]:map, int64:n, int64:border, BorderFill:fill) never fails {
+    int64:i = 0i64;
+    while (i < map.len) decreases (map.len - i) {
+        int64:at = i - border;
+        if (fill == BorderFill.Extrude) { at = is (at < 0i64) : 0i64 : (is (at >= n) : (n - 1i64) : at); }
+        map[i] = (is ((at < 0i64) || (at >= n)) : -1i64 : at) =>! int32;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+fixed int64:MAX_BORDER = 4096i64;
+
+// Copies a whole image to (x, y), and fills `border` pixels on each side of it: what a slot of an AtlasPacker has room for.
+pub func:blit_with_border = bool(uint8[]:dst, Raster:d, int64:x, int64:y, fixed uint8[]:src, Raster:s, int64:border, BorderFill:fill) never fails {
+    if ((!(raw drawable(dst.len, d, src.len, s, BlitMode.Copy))) || (border < 0i64) || (border > MAX_BORDER)) { pass false; }
+    if ((x < 0i64 - FAR) || (y < 0i64 - FAR) || (x > FAR) || (y > FAR)) { pass true; }
+    int64:w = s.w + 2i64 * border;
+    int64:h = s.h + 2i64 * border;
+    List<int32>:columns = raw filled(w, 0i32);
+    List<int32>:rows = raw filled(h, 0i32);
+    drop border_map(columns[0i64...w], s.w, border, fill);
+    drop border_map(rows[0i64...h], s.h, border, fill);
+    drop draw_mapped(dst, d, x - border, y - border, src, s, columns[0i64...w], rows[0i64...h], BlitMode.Copy);
+    pass true;
+};
+
+// Pixel i of n that show m others.
+func:stretched = int64(int64:i, int64:n, int64:m) never fails {
+    if ((n <= 0i64) || (n == m)) { pass i; }
+    pass (((2i64 * i + 1i64) * m) / (2i64 * n));
+};
+
+// The ends have `first` and `last` pixels, or a part of these when there is no room for both. The middle is stretched between them.
+func:frame_map = NIL(int32[]:map, int64:from, int64:n, int64:first, int64:last) never fails {
+    int64:left = first;
+    int64:right = last;
+    int64:both = first + last;
+    if (both > map.len) {
+        left = (2i64 * first * map.len + both) / (2i64 * both);
+        right = map.len - left;
+    }
+    int64:middle = map.len - left - right;
+    int64:i = 0i64;
+    while (i < map.len) decreases (map.len - i) {
+        int64:at = 0i64;
+        if (i < left) { at = raw stretched(i, left, first); }
+        else if (i < left + middle) { at = first + (raw stretched(i - left, middle, n - both)); }
+        else { at = n - last + (raw stretched(i - left - middle, right, last)); }
+        map[i] = (from + (is (at < n) : at : (n - 1i64))) =>! int32;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Draws the part `from` of an image as a frame that fills `to`: the corners keep their size, the edges get longer or shorter, and the
+// middle both. A pixel of the frame is one of the image, never a mixture. When `to` is smaller than the corners, they shrink.
+pub func:blit_nine = bool(uint8[]:dst, Raster:d, Area:to, fixed uint8[]:src, Raster:s, Area:from, Insets:e, BlitMode:mode) never fails {
+    if (!(raw drawable(dst.len, d, src.len, s, mode))) { pass false; }
+    if ((from.x < 0i64) || (from.y < 0i64) || (from.w < 1i64) || (from.h < 1i64) || (from.w > s.w) || (from.h > s.h)) { pass false; }
+    if ((from.x > s.w - from.w) || (from.y > s.h - from.h)) { pass false; }
+    if ((e.left < 0i64) || (e.right < 0i64) || (e.left > from.w) || (e.right > from.w - e.left)) { pass false; }
+    if ((e.top < 0i64) || (e.bottom < 0i64) || (e.top > from.h) || (e.bottom > from.h - e.top)) { pass false; }
+    if ((to.w > MAX_SIDE) || (to.h > MAX_SIDE)) { pass false; }
+    if ((to.w < 1i64) || (to.h < 1i64) || (to.x < 0i64 - FAR) || (to.y < 0i64 - FAR) || (to.x > FAR) || (to.y > FAR)) { pass true; }
+    List<int32>:columns = raw filled(to.w, 0i32);
+    List<int32>:rows = raw filled(to.h, 0i32);
+    drop frame_map(columns[0i64...to.w], from.x, from.w, e.left, e.right);
+    drop frame_map(rows[0i64...to.h], from.y, from.h, e.top, e.bottom);
+    drop draw_mapped(dst, d, to.x, to.y, src, s, columns[0i64...to.w], rows[0i64...to.h], mode);
+    pass true;
+};
+
+// --- Turned images ---------------------------------------------------------
+
+fixed int64:TILE = 64i64;       // columns at a time, so that few rows of the result are written alternately
+
+// Undoes an Exif orientation from 1 to 8. For 5 to 8, `d` has the width and height of `s` the other way round. The orientations 6 and 8 undo
+// each other, and any other one itself.
+pub func:blit_turned = bool(uint8[]:dst, Raster:d, fixed uint8[]:src, Raster:s, int64:turn) never fails {
+    bool:swap = turn >= 5i64;
+    if ((turn < 1i64) || (turn > 8i64) || (!(raw drawable(dst.len, d, src.len, s, BlitMode.Copy)))) { pass false; }
+    if ((d.w != (is (swap) : s.h : s.w)) || (d.h != (is (swap) : s.w : s.h))) { pass false; }
+    int64:bpp = raw bytes_per_pixel(s.format);
+    int64:left = 0i64;
+    while (left < s.w) decreases (s.w - left) {
+        int64:stop = is (s.w - left > TILE) : (left + TILE) : s.w;
+        int64:y = 0i64;
+        while (y < s.h) decreases (s.h - y) {
+            Route:p = raw route_of(turn, s.w, s.h, bpp, d.stride, y);
+            int64:x = left;
+            while (x < stop) decreases (stop - x) {
+                int64:at = y * s.stride + x * bpp;
+                if (bpp == 4i64) { drop store_le32(dst, p.at + x * p.step, raw load_le32(src, at)); }
+                else { drop copy_bytes(dst, p.at + x * p.step, src, at, bpp); }
+                x = x + 1i64;
+            }
+            y = y + 1i64;
+        }
+        left = stop;
+    }
+    pass true;
+};

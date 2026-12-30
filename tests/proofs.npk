@@ -17,6 +17,7 @@ use "../src/codecs/webp_vp8l.npk".*;
 use "../src/codecs/webp_vp8.npk".*;
 use "../src/codecs/webp_vp8_riff.npk".*;
 use "../src/ops/resample.npk".*;
+use "../src/ops/transform_blit.npk".*;
 use "../src/contracts/compress_port.npk".{Inflater, ZStep};
 use "./veil.npk".*;
 
@@ -738,5 +739,60 @@ pub func:resample_box_harness = int32() never fails {
     drop sized(2i64, 2i64, ResampleFilter.Box, PixelFormat.R8Unorm, PixelFormat.R8Unorm);
     drop sized(7i64, 4i64, ResampleFilter.Box, PixelFormat.Rgba16Unorm, PixelFormat.RgbaQ16Linear);
     drop sized(5i64, 3i64, ResampleFilter.Box, PixelFormat.RgbaQ16Linear, PixelFormat.Rgba16Unorm);
+    pass 0i32;
+};
+
+// Drawing at any place. The buffers are longer than the images: NIKOS knows how far each number goes, but not that a place and a length
+// belong together. That neither leaves its image is what tests/wp24_blit.py shows.
+fixed Raster:SEVEN = Raster{ w: 7i64, h: 5i64, stride: 32i64, format: PixelFormat.Bgra8Premul };
+fixed Raster:FOUR = Raster{ w: 4i64, h: 3i64, stride: 16i64, format: PixelFormat.Bgra8Premul };
+func:anywhere = int64() never fails { pass (raw veil_int(1i64, -40i64, 999i64)); };
+func:drawing = NIL(int64:what, BlitMode:mode, BorderFill:fill) never fails {
+    buffer:dst = buffer_new(512i64);
+    buffer:src = buffer_new(256i64);
+    drop veil_bytes(dst[0i64...512i64]);
+    drop veil_bytes(src[0i64...256i64]);
+    if (what == 0i64) {
+        discard(raw blit(dst[0i64...512i64], SEVEN, raw anywhere(), raw anywhere(), src[0i64...256i64], FOUR, Area{ x: raw anywhere(), y: raw anywhere(), w: raw anywhere(), h: raw anywhere() }, mode));
+    } else if (what == 1i64) {
+        discard(raw blit_with_border(dst[0i64...512i64], SEVEN, raw anywhere(), raw anywhere(), src[0i64...256i64], FOUR, 2i64, fill));
+    } else {
+        Insets:e = Insets{ left: raw veil_int(1i64, -1i64, 9i64), top: raw anywhere(), right: raw veil_int(1i64, -1i64, 9i64), bottom: raw anywhere() };
+        discard(raw blit_nine(dst[0i64...512i64], SEVEN, Area{ x: raw anywhere(), y: raw anywhere(), w: 9i64, h: 2i64 }, src[0i64...256i64], FOUR,
+                              Area{ x: raw anywhere(), y: raw anywhere(), w: 3i64, h: 2i64 }, e, mode));
+    }
+    pass NIL;
+};
+pub func:blit_harness = int32() never fails {
+    drop drawing(0i64, BlitMode.Copy, BorderFill.Clear);
+    drop drawing(0i64, BlitMode.Over, BorderFill.Clear);
+    pass 0i32;
+};
+pub func:blit_table_harness = int32() never fails {
+    drop drawing(1i64, BlitMode.Copy, BorderFill.Clear);
+    drop drawing(1i64, BlitMode.Copy, BorderFill.Extrude);
+    drop drawing(2i64, BlitMode.Over, BorderFill.Clear);
+    pass 0i32;
+};
+func:turning = NIL(int64:turn, PixelFormat:f) never fails {
+    Raster:s = raw raster_of(raw surface(f));
+    Raster:d = s;
+    if (turn >= 5i64) { d.w = 3i64; d.h = 5i64; }
+    d.stride = d.w * (raw bytes_per_pixel(f));
+    buffer:src = buffer_new(s.stride * s.h);
+    drop veil_bytes(src[0i64...(s.stride * s.h)]);
+    buffer:dst = buffer_new(d.stride * d.h);
+    discard(raw blit_turned(dst[0i64...(d.stride * d.h)], d, src[0i64...(s.stride * s.h)], s, turn));
+    pass NIL;
+};
+pub func:turn_harness = int32() never fails {
+    drop turning(1i64, PixelFormat.Bgra8Premul);
+    drop turning(2i64, PixelFormat.Rgb8Srgb);
+    drop turning(3i64, PixelFormat.Bgra8Premul);
+    drop turning(4i64, PixelFormat.Bgra8Premul);
+    drop turning(5i64, PixelFormat.Bgra8Premul);
+    drop turning(6i64, PixelFormat.Rgb8Srgb);
+    drop turning(7i64, PixelFormat.Bgra8Premul);
+    drop turning(8i64, PixelFormat.Bgra8Premul);
     pass 0i32;
 };

@@ -1,0 +1,92 @@
+mod:wp24_blit;
+
+// The functions of transform_blit.npk on buffers that a driver gives, and the facade's image_crop and image_turn. The bytes of a case are
+// 24 numbers, then the destination and then the source; its first number says how long the destination is. An answer has whether something was
+// drawn and all of the destination.
+use "../src/api/npkimg_api.npk".*;
+use "../src/session/byte_cursor.npk".*;
+use "./batch.npk".*;
+
+fixed PixelFormat[9]:PIXELS = [PixelFormat.R8Unorm, PixelFormat.Rg8Unorm, PixelFormat.Rgb8Srgb, PixelFormat.Rgba8Srgb, PixelFormat.Bgra8Srgb,
+                               PixelFormat.Rgba8Premul, PixelFormat.Bgra8Premul, PixelFormat.Rgba16Unorm, PixelFormat.RgbaQ16Linear];
+
+func:raster_at = Raster(int64[24]:n, int64:i) never fails {
+    pass Raster{ w: n[i], h: n[i + 1i64], stride: n[i + 2i64], format: PIXELS[n[i + 3i64]] };
+};
+func:area_at = Area(int64[24]:n, int64:i) never fails { pass Area{ x: n[i], y: n[i + 1i64], w: n[i + 2i64], h: n[i + 3i64] }; };
+
+func:show = NIL(ImgSession->:s, DecodeResult:r) never fails {
+    ImageSurface:info = raw image_surface(s, r.image);
+    int64:hot = (info.hotspot_x => int64) + (info.hotspot_y => int64) * 65536i64;
+    drop answer(r.status =>! int64, info.width => int64, info.stride_bytes => int64, hot, raw image_pixels(s, r.image));
+    drop image_release(s, r.image);
+    pass NIL;
+};
+
+func:work = NIL(ImgSession->:s, int64[24]:n, uint8[]:dst, fixed uint8[]:src) never fails {
+    Raster:d = raw raster_at(n, 1i64);
+    Raster:r = raw raster_at(n, 5i64);
+    BlitMode:mode = is (n[23i64] == 1i64) : BlitMode.Over : BlitMode.Copy;
+    bool:drawn = false;
+    pick (n[0i64]) {
+        (0i64) { drawn = raw blit(dst, d, n[9i64], n[10i64], src, r, raw area_at(n, 11i64), mode); },
+        (1i64) { drawn = raw blit_with_border(dst, d, n[9i64], n[10i64], src, r, n[11i64], is (n[23i64] == 1i64) : BorderFill.Extrude : BorderFill.Clear); },
+        (2i64) {
+            Insets:e = Insets{ left: n[17i64], top: n[18i64], right: n[19i64], bottom: n[20i64] };
+            drawn = raw blit_nine(dst, d, raw area_at(n, 13i64), src, r, raw area_at(n, 9i64), e, mode);
+        },
+        (3i64) { drawn = raw blit_turned(dst, d, src, r, n[9i64]); },
+        (*) {
+            DecodeResult:i = raw import_raw(s, r.format, r.w =>! int32, r.h =>! int32, r.stride =>! int32, src, DEFAULT_GUI_IMAGE_LIMITS, r.format);
+            DecodeResult:o = is (n[0i64] == 4i64) : (raw image_crop(s, i.image, raw area_at(n, 9i64), DEFAULT_GUI_IMAGE_LIMITS))
+                                                  : (raw image_turn(s, i.image, n[9i64], DEFAULT_GUI_IMAGE_LIMITS));
+            drop image_release(s, i.image);
+            drop show(s, o);
+            pass NIL;
+        }
+    }
+    drop answer(is (drawn) : 1i64 : 0i64, 0i64, 0i64, 0i64, dst);
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) { exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    ImgSession:s = raw session_new();
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        int64[24]:n = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+        int64:i = 0i64;
+        while (i < 24i64) decreases (24i64 - i) { n[i] = (raw load_le64(file.bytes[0i64...file.bytes.len], c.from + i * 8i64)) =>! int64; i = i + 1i64; }
+        int64:room = c.n[0i64];
+        buffer:dst = buffer_new(room);
+        drop copy_bytes(dst[0i64...room], 0i64, file.bytes[0i64...file.bytes.len], c.from + 192i64, room);
+        drop work(@s, n, dst[0i64...room], file.bytes[(c.from + 192i64 + room)...c.to]);
+        at = c.to;
+    }
+    if (s.held != 0i64) { drop say(STDERR, "the session still holds bytes"); exit 3i32; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

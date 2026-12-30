@@ -62,30 +62,29 @@ pub func:sink_open = RowSink(int64:w, int64:h, PixelFormat:format, int64:reduce_
         line: buffer_new(sw * (raw bytes_per_pixel(format))), sums: buffer_new(is (shift > 0i64) : (sw * 16i64) : 0i64) };
 };
 
-// Where the first pixel of row y of the reduced image goes, and how far the next one is from it.
+// Where the first pixel of row y of a w x h image goes when `turn`, an Exif orientation, is undone, and how far the next one is from it.
 #[derive(Copy)]
-struct:Route = { int64:at; int64:step; };
+pub struct:Route = { int64:at; int64:step; };
 
-func:route_of = Route(RowSink->:k, int64:y) never fails {
-    int64:bpp = raw bytes_per_pixel(k.format);
-    int64:right = (k.small_w - 1i64) * bpp;
-    int64:low = k.small_h - 1i64 - y;
-    pick (k.turn) {
-        (2i64) { pass Route{ at: y * k.stride + right, step: 0i64 - bpp }; },
-        (3i64) { pass Route{ at: low * k.stride + right, step: 0i64 - bpp }; },
-        (4i64) { pass Route{ at: low * k.stride, step: bpp }; },
-        (5i64) { pass Route{ at: y * bpp, step: k.stride }; },
-        (6i64) { pass Route{ at: low * bpp, step: k.stride }; },
-        (7i64) { pass Route{ at: low * bpp + (k.small_w - 1i64) * k.stride, step: 0i64 - k.stride }; },
-        (8i64) { pass Route{ at: y * bpp + (k.small_w - 1i64) * k.stride, step: 0i64 - k.stride }; },
-        (*)    { pass Route{ at: y * k.stride, step: bpp }; }
+pub func:route_of = Route(int64:turn, int64:w, int64:h, int64:bpp, int64:stride, int64:y) never fails {
+    int64:right = w - 1i64;
+    int64:low = h - 1i64 - y;
+    pick (turn) {
+        (2i64) { pass Route{ at: y * stride + right * bpp, step: 0i64 - bpp }; },
+        (3i64) { pass Route{ at: low * stride + right * bpp, step: 0i64 - bpp }; },
+        (4i64) { pass Route{ at: low * stride, step: bpp }; },
+        (5i64) { pass Route{ at: y * bpp, step: stride }; },
+        (6i64) { pass Route{ at: low * bpp, step: stride }; },
+        (7i64) { pass Route{ at: low * bpp + right * stride, step: 0i64 - stride }; },
+        (8i64) { pass Route{ at: y * bpp + right * stride, step: 0i64 - stride }; },
+        (*)    { pass Route{ at: y * stride, step: bpp }; }
     }
 };
 
 // k.line is row y of the reduced image. Every pixel of it goes to its own place.
 func:turn_line = NIL(RowSink->:k, int64:y) never fails {
     int64:bpp = raw bytes_per_pixel(k.format);
-    Route:p = raw route_of(k, y);
+    Route:p = raw route_of(k.turn, k.small_w, k.small_h, bpp, k.stride, y);
     int64:x = 0i64;
     while (x < k.small_w) decreases (k.small_w - x) {
         int64:to = p.at + x * p.step;
@@ -105,7 +104,7 @@ func:turn_line = NIL(RowSink->:k, int64:y) never fails {
 func:put8 = NIL(RowSink->:k, int64:y, fixed uint8[]:rgba) never fails {
     int64:n = k.small_w * (raw bytes_per_pixel(k.format));
     if ((k.turn == 1i64) || (k.turn == 4i64)) {
-        int64:at = (raw route_of(k, y)).at;
+        int64:at = (raw route_of(k.turn, k.small_w, k.small_h, raw bytes_per_pixel(k.format), k.stride, y)).at;
         drop row_from_rgba8(k.out[at...(at + n)], rgba, k.small_w, k.format);
         pass NIL;
     }
