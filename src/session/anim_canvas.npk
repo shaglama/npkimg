@@ -17,8 +17,7 @@ pub enum:Disposal = { Keep; Clear; Restore; };
 #[derive(Copy)]
 pub enum:Blend = {
     Replace;
-    Over;               // alpha compositing as the PNG specification has it
-    OverAsWebp;         // the same with the rounding of libwebp
+    Over;               // alpha compositing, as the specifications of PNG and WebP have it
 };
 
 // One frame as a codec finds it in the file.
@@ -97,20 +96,6 @@ func:over_8 = uint32(uint32:f, uint32:b) pure never fails {
     pass ((r | (g << 8u64) | (bl << 16u64) | (a << 24u64)) =>! uint32);
 };
 
-// BlendPixelNonPremult of libwebp's src/demux/anim_decode.c.
-func:over_webp = uint32(uint32:f, uint32:b) pure never fails {
-    uint32:fa = f >> 24u32;
-    if (fa == 0u32) { pass b; }
-    uint32:ba = ((b >> 24u32) *% (256u32 -% fa)) >> 8u32;
-    uint32:a = fa +% ba;
-    if (a == 0u32) { pass 0u32; }
-    uint32:scale = 16777216u32 / a;
-    uint32:r = (((f & 255u32) *% fa +% (b & 255u32) *% ba) *% scale) >> 24u32;
-    uint32:g = ((((f >> 8u32) & 255u32) *% fa +% ((b >> 8u32) & 255u32) *% ba) *% scale) >> 24u32;
-    uint32:bl = ((((f >> 16u32) & 255u32) *% fa +% ((b >> 16u32) & 255u32) *% ba) *% scale) >> 24u32;
-    pass (r | (g << 8u32) | (bl << 16u32) | (a << 24u32));
-};
-
 func:blend_16 = NIL(uint8[]:canvas, int64:to, fixed uint8[]:frame, int64:from) never fails {
     uint64:fa = (raw load_u16(frame, from + 6i64)) => uint64;
     if (fa == 0u64) { pass NIL; }
@@ -140,8 +125,7 @@ pub func:draw_area = NIL(uint8[]:canvas, int64:w, int64:cell, Area:a, fixed uint
                 if (cell == 8i64) { drop blend_16(canvas, at, frame, from + x * 8i64); }
                 else {
                     uint32:f = raw load_le32(frame, from + x * 4i64);
-                    uint32:b = raw load_le32(canvas, at);
-                    drop store_le32(canvas, at, is (blend == Blend.Over) : (raw over_8(f, b)) : (raw over_webp(f, b)));
+                    drop store_le32(canvas, at, raw over_8(f, raw load_le32(canvas, at)));
                 }
                 x = x + 1i64;
             }

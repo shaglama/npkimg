@@ -20,6 +20,12 @@ JPEG = ("jpeg_exif.block_whole=proofs.block_whole_model", "jpeg_exif.block_part=
         "jpeg_exif.emit_rows=proofs.emit_model", "jpeg_exif.read_quant=proofs.quant_model", "jpeg_exif.read_huffman=proofs.huffman_model",
         "jpeg_huff_idct.huff_defaults=proofs.defaults_model")
 MODELS |= {name: JPEG for name in ("jpeg", "jpeg_grey", "jpeg_pro", "jpeg_cmyk")}
+MODELS["vp8l"] = ("webp_vp8l.read_groups=proofs.groups_model", "webp_vp8l.coded_pixels=proofs.pixels_model", "webp_vp8l.small_image=proofs.small_model",
+                  "webp_vp8l.group_words=proofs.words_model", "webp_vp8l.count_groups=proofs.count_model")
+MODELS["vp8"] = ("webp_vp8.read_setup=proofs.setup_model", "webp_vp8.read_block=proofs.block_model", "webp_vp8.read_residuals=proofs.residuals_model",
+                 "webp_vp8.draw_block=proofs.draw_model", "webp_vp8.smooth_block=proofs.smooth_model")
+MODELS["webp_alpha"] = ("webp_vp8l.vp8l_pixels=proofs.vp8l_model",)
+MODELS["webp"] = ("webp_vp8l.vp8l_pixels=proofs.vp8l_model", "webp_vp8.vp8_planes=proofs.planes_model", SINK[0])
 MODELS["netpbm"] = SINK
 MODELS["icon"] = "png_apng.png_head=proofs.png_head_model", "png_apng.png_decode=proofs.png_decode_model", SINK[0]
 MODELS["gif"] = "compress_port.lzw_all=proofs.lzw_model", SINK[0]
@@ -34,12 +40,19 @@ program.both()
 program.no_floats()
 
 
-def prove(name: str) -> None:
+def prove(name: str) -> bool:
     begin = time.monotonic()
-    program.prove(f"{name}_harness", domains="interval", models=MODELS.get(name, ()))
+    try:
+        program.prove(f"{name}_harness", domains="interval", models=MODELS.get(name, ()))
+    except AssertionError as error:
+        print(f"  {name}: {error}", flush=True)
+        return False
     print(f"  {name}: {time.monotonic() - begin:.0f} s", flush=True)
+    return True
 
 
 with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as jobs:
-    list(jobs.map(prove, wanted))
-print(f"proofs PASS: {len(wanted)} of {len(names)} harnesses are SAFE")
+    proven = sum(jobs.map(prove, wanted))
+if proven < len(wanted):
+    sys.exit(f"proofs FAIL: {len(wanted) - proven} harnesses are not proven")
+print(f"proofs PASS: {proven} of {len(names)} harnesses are SAFE")

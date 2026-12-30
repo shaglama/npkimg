@@ -13,6 +13,9 @@ use "../src/codecs/netpbm_tga.npk".*;
 use "../src/codecs/png_apng.npk".*;
 use "../src/codecs/png_filters.npk".{unfilter_row};
 use "../src/codecs/qoi.npk".*;
+use "../src/codecs/webp_vp8l.npk".*;
+use "../src/codecs/webp_vp8.npk".*;
+use "../src/codecs/webp_vp8_riff.npk".*;
 use "../src/contracts/compress_port.npk".{Inflater, ZStep};
 use "./veil.npk".*;
 
@@ -228,7 +231,7 @@ func:frame_with = NIL(int64:cell, Blend:blend, PixelFormat:f) never fails {
 
 pub func:canvas_harness = int32() never fails {
     drop frame_with(4i64, Blend.Over, PixelFormat.Bgra8Premul);
-    drop frame_with(4i64, Blend.OverAsWebp, PixelFormat.Rgb8Srgb);
+    drop frame_with(4i64, Blend.Replace, PixelFormat.Rgb8Srgb);
     pass 0i32;
 };
 
@@ -419,6 +422,214 @@ pub func:jpeg_grey_harness = int32() never fails { drop jpeg_with(1i64, 1i64, 1i
 pub func:jpeg_pro_harness  = int32() never fails { drop jpeg_with(3i64, 2i64, 1i64, true, -1i64);  pass 0i32; };
 pub func:jpeg_cmyk_harness = int32() never fails { drop jpeg_with(4i64, 1i64, 2i64, false, 2i64);  pass 0i32; };
 
+// The container, whatever its chunks say.
+pub func:webp_parse_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    discard(raw webp_head(src[0i64...n]));
+    discard(raw webp_frame(src[0i64...n], 5i64, 3i64, raw veil_int(12i64, 0i64, ROOM)));
+    pass 0i32;
+};
+
+// A code of VP8L from any bits, and the pixels of 5 x 3 with it.
+pub func:vp8l_codes_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    LowBits:r = raw low_bits_from(raw veil_int(5i64, 0i64, 99i64));
+    buffer:cells = buffer_new(2620i64);
+    buffer:lens = buffer_new(2328i64);
+    discard(raw read_code(@r, src[0i64...n], 280i64, lens[0i64...2328i64], cells[0i64...2620i64]));
+    pass 0i32;
+};
+
+// Pixels from any tables and any bits, with one group of codes or many.
+pub func:vp8l_pixels_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    LowBits:r = raw low_bits_from(raw veil_int(5i64, 0i64, 99i64));
+    buffer:cells = buffer_new(40000i64);
+    drop veil_bytes(cells[0i64...40000i64]);
+    buffer:map = buffer_new(64i64);
+    drop veil_bytes(map[0i64...64i64]);
+    buffer:px = buffer_new(60i64);
+    discard(raw coded_pixels(@r, src[0i64...n], 5i64, 3i64, cells[0i64...40000i64], raw veil_int(3i64, 0i64, 11i64), map[0i64...64i64],
+                             Groups{ bits: raw veil_int(2i64, 0i64, 9i64), w: raw veil_int(2i64, 0i64, 9i64) }, px[0i64...60i64]));
+    pass 0i32;
+};
+
+// The same for the way through a whole image, with these in place of the two parts above.
+pub func:groups_model = ImgStatus(LowBits->:r, fixed uint8[]:src, int64:groups, int64:cache_bits, uint8[]:cells) never fails {
+    pass (is ((raw veil_int(0i64, 0i64, 1i64)) == 0i64) : ImgStatus.Ok : ImgStatus.ErrCorruptData);
+};
+pub func:pixels_model = ImgStatus(LowBits->:r, fixed uint8[]:src, int64:w, int64:h, fixed uint8[]:cells, int64:cache_bits, fixed uint8[]:map, Groups:groups,
+                                  uint8[]:px) never fails {
+    drop veil_bytes(px);
+    pass (is ((raw veil_int(0i64, 0i64, 1i64)) == 0i64) : ImgStatus.Ok : ImgStatus.ErrCorruptData);
+};
+pub func:words_model = int64(int64:cache_bits) never fails { pass 3000i64; };          // NIKOS needs one size for the tables
+pub func:count_model = int64(fixed uint8[]:map) never fails { pass 1i64; };
+pub func:small_model = Pixels(LowBits->:r, fixed uint8[]:src, int64:w, int64:h, Budget->:b) never fails {
+    buffer:px = buffer_new(1024i64);
+    drop veil_bytes(px[0i64...1024i64]);
+    pass Pixels{ status: (is ((raw veil_int(0i64, 0i64, 1i64)) == 0i64) : ImgStatus.Ok : ImgStatus.ErrCorruptData), px: move(px) };
+};
+
+pub func:vp8l_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    Budget:b = raw budget();
+    Vp8lHead:h = raw vp8l_header(src[0i64...n]);
+    Pixels:p = raw vp8l_pixels(src[0i64...n], h.from, 5i64, 3i64, @b);
+    if (p.status == ImgStatus.ErrOutputTooSmall) { pass 1i32; }
+    pass 0i32;
+};
+
+pub func:vp8l_transforms_harness = int32() never fails {
+    buffer:px = buffer_new(60i64);
+    buffer:tiles = buffer_new(1024i64);
+    drop veil_bytes(px[0i64...60i64]);
+    drop veil_bytes(tiles[0i64...1024i64]);
+    int64:bits = raw veil_int(2i64, 2i64, 9i64);
+    drop undo_predict(px[0i64...60i64], 5i64, 3i64, tiles[0i64...1024i64], bits);
+    drop undo_cross(px[0i64...60i64], 5i64, 3i64, tiles[0i64...1024i64], bits);
+    drop undo_subtract(px[0i64...60i64], 15i64);
+    drop undo_palette(px[0i64...60i64], 5i64, 3i64, tiles[0i64...1024i64], raw veil_int(2i64, 0i64, 3i64));
+    pass 0i32;
+};
+
+// VP8: its header, the modes of a macroblock and its coefficients, from any bits.
+pub func:vp8_header_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    discard(raw vp8_header(src[0i64...n]));
+    buffer:probs = buffer_new(1056i64);
+    drop veil_bytes(probs[0i64...1056i64]);
+    Bools:d = raw bools_from(raw veil_int(10i64, 0i64, 999i64), raw veil_int(50i64, 0i64, 999i64));
+    discard(raw read_setup(@d, src[0i64...n], probs[0i64...1056i64]));
+    pass 0i32;
+};
+
+func:any_setup = Vp8Setup() never fails {
+    Vp8Setup:s = raw no_setup();
+    int64:v = raw veil_int(9i64, 0i64, 999i64);
+    s.y_dc = [v, v, v, v];
+    s.y_ac = [v, v, v, v];
+    s.y2_dc = [v, v, v, v];
+    s.y2_ac = [v, v, v, v];
+    s.uv_dc = [v, v, v, v];
+    s.uv_ac = [v, v, v, v];
+    int64:l = raw veil_int(9i64, 0i64, 200i64);
+    s.edge_limit = [l, l, l, l, l, l, l, l];
+    s.inner_limit = [l, l, l, l, l, l, l, l];
+    s.map = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    s.skips = s.map;
+    pass s;
+};
+
+pub func:vp8_block_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    Vp8Setup:s = raw any_setup();
+    buffer:probs = buffer_new(1056i64);
+    drop veil_bytes(probs[0i64...1056i64]);
+    Bools:d = raw bools_from(raw veil_int(10i64, 0i64, 999i64), raw veil_int(50i64, 0i64, 999i64));
+    buffer:above = buffer_new(9i64);
+    buffer:left = buffer_new(9i64);
+    Block:m = raw read_block(@d, src[0i64...n], @s, above[0i64...4i64], left[0i64...4i64]);
+    List<int32>:coefs = raw filled(384i64, 0i32);
+    List<int32>:dcs = raw filled(16i64, 0i32);
+    m.split = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    discard(raw read_residuals(@d, src[0i64...n], probs[0i64...1056i64], @s, m, above[0i64...9i64], left[0i64...9i64], coefs[0i64...384i64], dcs[0i64...16i64]));
+    pass 0i32;
+};
+
+func:any_block = Block() never fails {
+    int64:a = raw veil_int(4i64, 0i64, 9i64);
+    pass Block{ segment: raw veil_int(1i64, 0i64, 3i64), skip: false, split: (raw veil_int(1i64, 0i64, 1i64)) == 1i64, y_mode: raw veil_int(1i64, 0i64, 3i64),
+                uv_mode: raw veil_int(1i64, 0i64, 3i64), sub: [a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a] };
+};
+
+// Prediction, residual and loop filter of any macroblock in an image of two by two.
+pub func:vp8_draw_harness = int32() never fails {
+    Planes:l = raw lay_planes(20i64, 20i64);
+    buffer:px = buffer_new(l.size);
+    drop veil_bytes(px[0i64...l.size]);
+    List<int32>:coefs = raw filled(384i64, (raw veil_int(9i64, -9999i64, 9999i64)) =>! int32);
+    drop draw_block(px[0i64...l.size], l, raw veil_int(1i64, 0i64, 1i64), raw veil_int(1i64, 0i64, 1i64), raw any_block(), true, coefs[0i64...384i64]);
+    pass 0i32;
+};
+
+pub func:vp8_filter_harness = int32() never fails {
+    Planes:l = raw lay_planes(20i64, 20i64);
+    buffer:px = buffer_new(l.size);
+    drop veil_bytes(px[0i64...l.size]);
+    Vp8Setup:s = raw any_setup();
+    drop smooth_block(px[0i64...l.size], l, raw veil_int(1i64, 0i64, 1i64), raw veil_int(1i64, 0i64, 1i64), @s, raw veil_int(7i64, 0i64, 15i64));
+    s.simple_filter = true;
+    drop smooth_block(px[0i64...l.size], l, raw veil_int(1i64, 0i64, 1i64), raw veil_int(1i64, 0i64, 1i64), @s, raw veil_int(7i64, 0i64, 15i64));
+    pass 0i32;
+};
+
+// The way through a frame, with these in place of what the harnesses above cover.
+pub func:setup_model = Vp8Setup(Bools->:d, fixed uint8[]:src, uint8[]:probs) never fails {
+    Vp8Setup:s = raw any_setup();
+    s.partitions = raw veil_int(1i64, 1i64, 8i64);
+    s.filter_level = raw veil_int(1i64, 0i64, 63i64);
+    pass s;
+};
+pub func:block_model = Block(Bools->:d, fixed uint8[]:src, Vp8Setup->:s, uint8[]:above, uint8[]:left) never fails { pass (raw any_block()); };
+pub func:residuals_model = bool(Bools->:d, fixed uint8[]:src, fixed uint8[]:probs, Vp8Setup->:s, Block:m, uint8[]:above, uint8[]:left, int32[]:coefs, int32[]:dcs) never fails {
+    pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64);
+};
+pub func:draw_model = NIL(uint8[]:px, Planes:l, int64:mx, int64:my, Block:m, bool:has_residual, int32[]:coefs) never fails { pass NIL; };
+pub func:smooth_model = NIL(uint8[]:px, Planes:l, int64:mx, int64:my, Vp8Setup->:s, int64:how) never fails { pass NIL; };
+pub func:vp8l_model = Pixels(fixed uint8[]:src, LowBits:from, int64:w, int64:h, Budget->:b) never fails {
+    buffer:px = buffer_new(60i64);
+    drop veil_bytes(px[0i64...60i64]);
+    pass Pixels{ status: (is ((raw veil_int(0i64, 0i64, 1i64)) == 0i64) : ImgStatus.Ok : ImgStatus.ErrCorruptData), px: move(px) };
+};
+
+pub func:vp8_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    Budget:b = raw budget();
+    RowSink:k = raw plain_sink(5i64, 3i64);
+    Planes:l = raw lay_planes(5i64, 3i64);
+    buffer:px = buffer_new(l.size);
+    Vp8Head:h = raw vp8_header(src[0i64...n]);
+    discard(raw vp8_planes(src[0i64...n], h, l, px[0i64...l.size]));
+    drop veil_bytes(px[0i64...l.size]);
+    buffer:row = buffer_new(20i64);
+    buffer:chroma = buffer_new(14i64);
+    drop yuv_row(px[0i64...l.size], l, 5i64, 3i64, raw veil_int(1i64, 0i64, 2i64), chroma[0i64...14i64], row[0i64...20i64], 0i64);
+    pass 0i32;
+};
+
+// Alpha, and a lossless or lossy image on its way to the sink. `vp8_planes` has been covered.
+pub func:planes_model = ImgStatus(fixed uint8[]:data, Vp8Head:head, Planes:l, uint8[]:px) never fails {
+    pass (is ((raw veil_int(0i64, 0i64, 1i64)) == 0i64) : ImgStatus.Ok : ImgStatus.ErrCorruptData);
+};
+pub func:webp_alpha_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    Budget:b = raw budget();
+    buffer:a = buffer_new(15i64);
+    discard(raw alpha_plane(src[0i64...n], 5i64, 3i64, a[0i64...15i64], @b));
+    pass 0i32;
+};
+pub func:webp_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    Budget:b = raw budget();
+    RowSink:k = raw plain_sink(5i64, 3i64);
+    WebpImage:m = WebpImage{ kind: 1278758998i64, at: raw veil_int(9i64, 0i64, ROOM), len: raw veil_int(9i64, 0i64, ROOM), alpha_at: 0i64, alpha_len: 0i64 };
+    discard(raw decode_coded(src[0i64...n], m, Area{ x: 0i64, y: 0i64, w: 5i64, h: 3i64 }, @k, @b));
+    m.kind = 540561494i64;
+    m.alpha_len = raw veil_int(9i64, 0i64, ROOM);
+    discard(raw decode_coded(src[0i64...n], m, Area{ x: 0i64, y: 0i64, w: 5i64, h: 3i64 }, @k, @b));
+    pass 0i32;
+};
+
 func:surface = ImageSurface(PixelFormat:f) pure never fails {
     pass ImageSurface{ id: NO_IMAGE, width: 5i32, height: 3i32, stride_bytes: (raw stride_of(5i64, f)) =>! int32, format: f, cicp: CICP_SRGB,
                        exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: 3i64 * (raw stride_of(5i64, f)) };
@@ -445,7 +656,9 @@ func:main = int32(cstring[]:argv) {
               + (raw png_grey_alpha_harness()) + (raw apng_harness()) + (raw canvas_harness()) + (raw canvas_wide_harness()) + (raw icon_harness()) + (raw gif_parse_harness())
               + (raw gif_harness()) + (raw jpeg_parse_harness()) + (raw jpeg_tables_harness()) + (raw jpeg_block_harness())
               + (raw jpeg_rows_harness()) + (raw jpeg_rows_more_harness()) + (raw jpeg_harness()) + (raw jpeg_grey_harness()) + (raw jpeg_pro_harness())
-              + (raw jpeg_cmyk_harness());
+              + (raw jpeg_cmyk_harness()) + (raw webp_parse_harness()) + (raw vp8l_codes_harness()) + (raw vp8l_transforms_harness())
+              + (raw vp8l_pixels_harness()) + (raw vp8l_harness()) + (raw vp8_header_harness()) + (raw vp8_block_harness()) + (raw vp8_draw_harness())
+              + (raw vp8_filter_harness()) + (raw vp8_harness()) + (raw webp_alpha_harness()) + (raw webp_harness());
     exit bad;
 };
 

@@ -25,8 +25,9 @@
 # --traps 4119,4115 asks for more: that every one of Nitpick's own traps but those with
 # these codes is proven to be out of reach (4119 is a loop's `decreases` measure).
 #
-# --model A=B analyzes calls of the function A as calls of B, which has to have the same type. It is for functions of
-# another repository that has proofs of its own: B gives back anything that A may.
+# --model A=B analyzes calls of the function A as calls of B, which has to have the same type. It is for functions that
+# are proven by another harness or in another repository: B gives back anything that A may. B must not call A, not even
+# through others: NIKOS knows nothing any more behind a recursion.
 #
 # A program that uses vectors is analyzed lane by lane, with every function put into
 # the harness, and in the `interval` domain only: the other is too slow for functions

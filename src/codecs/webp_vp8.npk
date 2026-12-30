@@ -1,0 +1,991 @@
+mod:webp_vp8;
+
+// VP8, the lossy codec of WebP: a single key frame of RFC 6386, and the alpha that WebP stores next to it. The three planes are those of
+// every VP8 decoder, bit for bit, and the pixels those of libwebp without dithering.
+use "../session/row_sink.npk".*;
+use "../session/anim_canvas.npk".{Area};
+use "../session/byte_cursor.npk".*;
+use "./vp8_tables.npk".*;
+use "./webp_vp8l.npk".*;
+
+// --- The boolean decoder ---------------------------------------------------
+
+// `value` has `bits` more bits than the eight that are compared next, and `span` is one less than in the RFC. Behind the end come zeros.
+#[derive(Copy)]
+pub struct:Bools = { uint64:value; int64:bits; uint64:span; int64:at; int64:stop; bool:over; };
+
+pub func:bools_from = Bools(int64:at, int64:stop) pure never fails {
+    pass Bools{ value: 0u64, bits: -8i64, span: 254u64, at: at, stop: stop, over: false };
+};
+
+func:more_bits = NIL(Bools->:d, fixed uint8[]:src) never fails {
+    if ((d.at >= 0i64) && (d.stop - d.at >= 4i64) && (d.stop <= src.len)) {
+        uint32:w = raw load_le32(src, d.at);
+        uint32:turned = (w << 24u32) | ((w & 65280u32) << 8u32) | ((w >> 8u32) & 65280u32) | (w >> 24u32);
+        d.value = (d.value << 32u64) | (turned => uint64);
+        d.bits = d.bits + 32i64;
+        d.at = d.at + 4i64;
+        pass NIL;
+    }
+    d.value = d.value << 8u64;
+    d.bits = d.bits + 8i64;
+    if ((d.at >= 0i64) && (d.at < d.stop) && (d.at < src.len)) {
+        d.value = d.value | (src[d.at] => uint64);
+        d.at = d.at + 1i64;
+    } else { d.over = true; }
+    pass NIL;
+};
+
+// How far a range below 127 has to be shifted to be at least that again
+fixed uint8[128]:SHIFT = [
+    7u8, 6u8, 6u8, 5u8, 5u8, 5u8, 5u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8
+];
+
+// One decision, true with the probability 1 - prob / 256.
+func:flip = bool(Bools->:d, fixed uint8[]:src, uint8:prob) never fails {
+    if (d.bits < 0i64) { drop more_bits(d, src); }
+    uint64:place = (d.bits & 63i64) =>! uint64;
+    uint64:split = (d.span *% (prob => uint64)) >> 8u64;
+    bool:one = (d.value >> place) > split;
+    uint64:r = split;
+    if (one) {
+        r = d.span -% split -% 1u64;
+        d.value = d.value -% ((split +% 1u64) << place);
+    }
+    if (r < 127u64) {
+        uint64:s = SHIFT[(r & 127u64) =>! int64] => uint64;
+        r = ((r +% 1u64) << s) -% 1u64;
+        d.bits = d.bits -% (s =>! int64);
+    }
+    d.span = r;
+    pass one;
+};
+
+// n bits, the highest first, each as likely as not
+func:literal = int64(Bools->:d, fixed uint8[]:src, int64:n) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { v = v * 2i64 + (is (raw flip(d, src, 128u8)) : 1i64 : 0i64); i = i + 1i64; }
+    pass v;
+};
+
+// A bit that says whether there is a number, then its size and its sign
+func:maybe_signed = int64(Bools->:d, fixed uint8[]:src, int64:n) never fails {
+    if (!(raw flip(d, src, 128u8))) { pass 0i64; }
+    int64:v = raw literal(d, src, n);
+    pass (is (raw flip(d, src, 128u8)) : (0i64 - v) : v);
+};
+
+// --- Headers ---------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:Vp8Head = { ImgStatus:status; int64:w; int64:h; int64:first_len; };
+
+// The ten bytes before the first partition
+pub func:vp8_header = Vp8Head(fixed uint8[]:data) never fails {
+    Cursor:c = raw cursor_at(0i64);
+    int64:tag = raw le24(@c, data);
+    int64:start = raw le24(@c, data);
+    int64:w = raw le16(@c, data);
+    int64:h = raw le16(@c, data);
+    Vp8Head:p = Vp8Head{ status: ImgStatus.Ok, w: w & 16383i64, h: h & 16383i64, first_len: tag >> 5i64 };
+    if (c.short) { p.status = ImgStatus.ErrTruncatedHeader; }
+    else if ((tag & 1i64) != 0i64) { p.status = ImgStatus.ErrNotAKeyframe; }
+    else if ((start != 2752925i64) || (((tag >> 1i64) & 7i64) > 3i64) || ((tag & 16i64) == 0i64)) { p.status = ImgStatus.ErrInvalidHeader; }
+    else if ((p.w == 0i64) || (p.h == 0i64)) { p.status = ImgStatus.ErrInvalidDimensions; }
+    pass p;
+};
+
+// What the first partition says before the macroblocks. The arrays have an entry for each of the four segments.
+#[derive(Copy)]
+pub struct:Vp8Setup = {
+    bool:segmented;
+    bool:map;                                   // each macroblock names its segment
+    uint8[3]:map_probs;
+    bool:simple_filter;
+    int64:filter_level;                         // 0 = no filter at all
+    int64[4]:y_dc; int64[4]:y_ac;               // quantizer steps
+    int64[4]:y2_dc; int64[4]:y2_ac;
+    int64[4]:uv_dc; int64[4]:uv_ac;
+    int64[8]:inner_limit;                       // of the loop filter: twice a segment, without and with subblock modes
+    int64[8]:edge_limit;
+    int64[8]:hev;
+    int64:partitions;
+    bool:skips; uint8:skip_prob;
+};
+
+func:within = int64(int64:v, int64:top) pure never fails { pass (is (v < 0i64) : 0i64 : (is (v > top) : top : v)); };
+
+pub func:no_setup = Vp8Setup() never fails {
+    int64[4]:zero4 = [0i64, 0i64, 0i64, 0i64];
+    int64[8]:zero8 = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    pass Vp8Setup{ segmented: false, map: false, map_probs: [255u8, 255u8, 255u8], simple_filter: false, filter_level: 0i64, y_dc: zero4, y_ac: zero4,
+                   y2_dc: zero4, y2_ac: zero4, uv_dc: zero4, uv_ac: zero4, inner_limit: zero8, edge_limit: zero8, hev: zero8, partitions: 1i64, skips: false,
+                   skip_prob: 0u8 };
+};
+
+// Reads it and changes `probs`, which has the default probabilities of the coefficients.
+pub func:read_setup = Vp8Setup(Bools->:d, fixed uint8[]:src, uint8[]:probs) never fails {
+    Vp8Setup:s = raw no_setup();
+    discard(raw literal(d, src, 2i64));                         // the colour space, and a promise about clamping
+    int64[4]:quantizer = [0i64, 0i64, 0i64, 0i64];
+    int64[4]:strength = quantizer;
+    bool:absolute = false;
+    s.segmented = raw flip(d, src, 128u8);
+    int64:i = 0i64;
+    if (s.segmented) {
+        s.map = raw flip(d, src, 128u8);
+        if (raw flip(d, src, 128u8)) {
+            absolute = raw flip(d, src, 128u8);
+            while (i < 4i64) decreases (4i64 - i) { quantizer[i] = raw maybe_signed(d, src, 7i64); i = i + 1i64; }
+            i = 0i64;
+            while (i < 4i64) decreases (4i64 - i) { strength[i] = raw maybe_signed(d, src, 6i64); i = i + 1i64; }
+        }
+        i = 0i64;
+        while ((i < 3i64) && s.map) decreases (3i64 - i) {
+            if (raw flip(d, src, 128u8)) { s.map_probs[i] = (raw literal(d, src, 8i64)) =>! uint8; }
+            i = i + 1i64;
+        }
+    }
+    s.simple_filter = raw flip(d, src, 128u8);
+    s.filter_level = raw literal(d, src, 6i64);
+    int64:sharpness = raw literal(d, src, 3i64);
+    int64:intra_delta = 0i64;                                   // for all macroblocks of a key frame
+    int64:sub_delta = 0i64;                                     // and for those with subblock modes
+    if (raw flip(d, src, 128u8)) {
+        if (raw flip(d, src, 128u8)) {
+            i = 0i64;
+            while (i < 8i64) decreases (8i64 - i) {             // four for reference frames, four for modes
+                int64:v = raw maybe_signed(d, src, 6i64);
+                if (i == 0i64) { intra_delta = v; }
+                if (i == 4i64) { sub_delta = v; }
+                i = i + 1i64;
+            }
+        }
+    }
+    s.partitions = 1i64 << (raw literal(d, src, 2i64));
+    int64:base = raw literal(d, src, 7i64);
+    int64[5]:shift = [0i64, 0i64, 0i64, 0i64, 0i64];            // of Y's DC, Y2's DC and AC, chroma's DC and AC
+    i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) { shift[i] = raw maybe_signed(d, src, 4i64); i = i + 1i64; }
+    i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        int64:q = is (s.segmented) : (quantizer[i] + (is (absolute) : 0i64 : base)) : base;
+        s.y_dc[i] = DC_STEP[raw within(q + shift[0i64], 127i64)];
+        s.y_ac[i] = AC_STEP[raw within(q, 127i64)];
+        s.y2_dc[i] = 2i64 * DC_STEP[raw within(q + shift[1i64], 127i64)];
+        s.y2_ac[i] = (AC_STEP[raw within(q + shift[2i64], 127i64)] * 155i64) / 100i64;
+        if (s.y2_ac[i] < 8i64) { s.y2_ac[i] = 8i64; }
+        s.uv_dc[i] = DC_STEP[raw within(q + shift[3i64], 117i64)];
+        s.uv_ac[i] = AC_STEP[raw within(q + shift[4i64], 127i64)];
+        int64:sub = 0i64;
+        while (sub < 2i64) decreases (2i64 - sub) {
+            int64:level = is (s.segmented) : (strength[i] + (is (absolute) : 0i64 : s.filter_level)) : s.filter_level;
+            level = raw within(level + intra_delta + (is (sub == 1i64) : sub_delta : 0i64), 63i64);
+            if (level > 0i64) {
+                int64:inner = is (sharpness > 4i64) : (level >> 2i64) : (is (sharpness > 0i64) : (level >> 1i64) : level);
+                if ((sharpness > 0i64) && (inner > 9i64 - sharpness)) { inner = 9i64 - sharpness; }
+                if (inner < 1i64) { inner = 1i64; }
+                s.inner_limit[i * 2i64 + sub] = inner;
+                s.edge_limit[i * 2i64 + sub] = 2i64 * level + inner;
+                s.hev[i * 2i64 + sub] = is (level >= 40i64) : 2i64 : (is (level >= 15i64) : 1i64 : 0i64);
+            }
+            sub = sub + 1i64;
+        }
+        i = i + 1i64;
+    }
+    discard(raw flip(d, src, 128u8));                           // whether the probabilities are kept for a next frame
+    i = 0i64;
+    while (i < 1056i64) decreases (1056i64 - i) {
+        if (raw flip(d, src, COEF_UPDATE[i])) { probs[i] = (raw literal(d, src, 8i64)) =>! uint8; }
+        i = i + 1i64;
+    }
+    s.skips = raw flip(d, src, 128u8);
+    if (s.skips) { s.skip_prob = (raw literal(d, src, 8i64)) =>! uint8; }
+    pass s;
+};
+
+// --- Modes -----------------------------------------------------------------
+
+// The numbers of the RFC, for a whole macroblock and for its subblocks
+fixed int64:DC_PRED = 0i64;
+fixed int64:TM_PRED = 1i64;
+fixed int64:VE_PRED = 2i64;
+fixed int64:HE_PRED = 3i64;
+fixed int64:LD_PRED = 4i64;
+fixed int64:RD_PRED = 5i64;
+fixed int64:VR_PRED = 6i64;
+fixed int64:VL_PRED = 7i64;
+fixed int64:HD_PRED = 8i64;
+fixed int64:HU_PRED = 9i64;
+
+#[derive(Copy)]
+pub struct:Block = {
+    int64:segment;
+    bool:skip;                                  // it has no coefficients
+    bool:split;                                 // each subblock has a mode of its own
+    int64:y_mode; int64:uv_mode;
+    int64[16]:sub;
+};
+
+// Section 11.2's tree for the mode of a subblock
+func:read_submode = int64(Bools->:d, fixed uint8[]:src, int64:above, int64:left) never fails {
+    int64:p = (above * 10i64 + left) * 9i64;
+    if (!(raw flip(d, src, SUBMODE[p])))        { pass DC_PRED; }
+    if (!(raw flip(d, src, SUBMODE[p + 1i64]))) { pass TM_PRED; }
+    if (!(raw flip(d, src, SUBMODE[p + 2i64]))) { pass VE_PRED; }
+    if (!(raw flip(d, src, SUBMODE[p + 3i64]))) {
+        if (!(raw flip(d, src, SUBMODE[p + 4i64]))) { pass HE_PRED; }
+        pass (is (raw flip(d, src, SUBMODE[p + 5i64])) : VR_PRED : RD_PRED);
+    }
+    if (!(raw flip(d, src, SUBMODE[p + 6i64]))) { pass LD_PRED; }
+    if (!(raw flip(d, src, SUBMODE[p + 7i64]))) { pass VL_PRED; }
+    pass (is (raw flip(d, src, SUBMODE[p + 8i64])) : HU_PRED : HD_PRED);
+};
+
+// The modes of a macroblock. `above` and `left` have the submodes of the subblocks around it and get its own.
+pub func:read_block = Block(Bools->:d, fixed uint8[]:src, Vp8Setup->:s, uint8[]:above, uint8[]:left) never fails {
+    int64[16]:none = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    Block:m = Block{ segment: 0i64, skip: false, split: false, y_mode: DC_PRED, uv_mode: DC_PRED, sub: none };
+    if (s.map) {
+        if (raw flip(d, src, s.map_probs[0i64])) { m.segment = is (raw flip(d, src, s.map_probs[2i64])) : 3i64 : 2i64; }
+        else { m.segment = is (raw flip(d, src, s.map_probs[1i64])) : 1i64 : 0i64; }
+    }
+    if (s.skips) { m.skip = raw flip(d, src, s.skip_prob); }
+    m.split = !(raw flip(d, src, 145u8));
+    int64:i = 0i64;
+    if (m.split) {
+        while (i < 16i64) decreases (16i64 - i) {
+            int64:x = i & 3i64;
+            int64:y = i >> 2i64;
+            int64:mode = raw read_submode(d, src, above[x] => int64, left[y] => int64);
+            m.sub[i] = mode;
+            above[x] = mode =>! uint8;
+            left[y] = mode =>! uint8;
+            i = i + 1i64;
+        }
+    } else {
+        if (raw flip(d, src, 156u8)) { m.y_mode = is (raw flip(d, src, 128u8)) : TM_PRED : HE_PRED; }
+        else { m.y_mode = is (raw flip(d, src, 163u8)) : VE_PRED : DC_PRED; }
+        while (i < 4i64) decreases (4i64 - i) { above[i] = m.y_mode =>! uint8; left[i] = m.y_mode =>! uint8; i = i + 1i64; }
+    }
+    if (raw flip(d, src, 142u8)) {
+        m.uv_mode = VE_PRED;
+        if (raw flip(d, src, 114u8)) { m.uv_mode = is (raw flip(d, src, 183u8)) : TM_PRED : HE_PRED; }
+    }
+    pass m;
+};
+
+// --- Coefficients ----------------------------------------------------------
+
+fixed int64[16]:ZIGZAG = [0i64, 1i64, 4i64, 8i64, 5i64, 2i64, 3i64, 6i64, 9i64, 12i64, 13i64, 10i64, 7i64, 11i64, 14i64, 15i64];
+fixed int64[17]:BAND = [0i64, 1i64, 2i64, 3i64, 6i64, 4i64, 5i64, 6i64, 6i64, 6i64, 6i64, 6i64, 6i64, 6i64, 6i64, 7i64, 0i64];
+fixed uint8[26]:MORE_BITS = [173u8, 148u8, 140u8, 0u8, 176u8, 155u8, 140u8, 135u8, 0u8, 180u8, 157u8, 141u8, 134u8, 130u8, 0u8,
+                            254u8, 254u8, 243u8, 230u8, 196u8, 177u8, 153u8, 140u8, 133u8, 130u8, 129u8];
+fixed int64[4]:MORE_AT = [0i64, 4i64, 9i64, 15i64];
+fixed int64[4]:MORE_LEN = [3i64, 4i64, 5i64, 11i64];
+
+// A value of 2 or more, by the probabilities at p
+func:large_value = int64(Bools->:d, fixed uint8[]:src, fixed uint8[]:probs, int64:p) never fails {
+    if (!(raw flip(d, src, probs[p + 3i64]))) {
+        if (!(raw flip(d, src, probs[p + 4i64]))) { pass 2i64; }
+        pass (is (raw flip(d, src, probs[p + 5i64])) : 4i64 : 3i64);
+    }
+    if (!(raw flip(d, src, probs[p + 6i64]))) {
+        if (!(raw flip(d, src, probs[p + 7i64]))) { pass (is (raw flip(d, src, 159u8)) : 6i64 : 5i64); }
+        int64:v = is (raw flip(d, src, 165u8)) : 9i64 : 7i64;
+        pass (is (raw flip(d, src, 145u8)) : (v + 1i64) : v);
+    }
+    int64:kind = 0i64;
+    if (raw flip(d, src, probs[p + 8i64])) { kind = is (raw flip(d, src, probs[p + 10i64])) : 3i64 : 2i64; }
+    else { kind = is (raw flip(d, src, probs[p + 9i64])) : 1i64 : 0i64; }
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < MORE_LEN[kind]) decreases (MORE_LEN[kind] - i) {
+        v = v * 2i64 + (is (raw flip(d, src, MORE_BITS[MORE_AT[kind] + i])) : 1i64 : 0i64);
+        i = i + 1i64;
+    }
+    pass (v + 3i64 + (8i64 << kind));
+};
+
+// The 16 coefficients of a subblock from number `first` on, dequantized, in natural order at `at`. `kind` is the kind of block in the
+// tables: 0 luma without its DC, 1 the DCs of a macroblock, 2 chroma, 3 luma. Gives the number of the last one, plus one.
+pub func:read_coefs = int64(Bools->:d, fixed uint8[]:src, fixed uint8[]:probs, int64:kind, int64:context, int64:first, int64:dc, int64:ac, int32[]:out, int64:at) never fails {
+    int64:base = kind * 264i64;
+    int64:n = first;
+    int64:p = base + BAND[n] * 33i64 + context * 11i64;
+    while (n < 16i64) decreases (16i64 - n) {
+        if (!(raw flip(d, src, probs[p]))) { pass n; }
+        while (!(raw flip(d, src, probs[p + 1i64]))) decreases (16i64 - n) {
+            n = n + 1i64;
+            if (n == 16i64) { pass 16i64; }
+            p = base + BAND[n] * 33i64;
+        }
+        int64:v = 1i64;
+        int64:next = 11i64;
+        if (raw flip(d, src, probs[p + 2i64])) { v = raw large_value(d, src, probs, p); next = 22i64; }
+        if (raw flip(d, src, 128u8)) { v = 0i64 - v; }
+        out[at + ZIGZAG[n]] = (v * (is (n > 0i64) : ac : dc)) =>! int32;
+        n = n + 1i64;
+        p = base + BAND[n] * 33i64 + next;
+    }
+    pass 16i64;
+};
+
+// Spreads the 16 DCs of a macroblock, which were transformed once more, over its subblocks.
+pub func:undo_walsh = NIL(fixed int32[]:c, int32[]:out) never fails {
+    int32[16]:t = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        int32:a = c[i] +% c[12i64 + i];
+        int32:b = c[4i64 + i] +% c[8i64 + i];
+        int32:e = c[4i64 + i] -% c[8i64 + i];
+        int32:f = c[i] -% c[12i64 + i];
+        t[i] = a +% b;
+        t[8i64 + i] = a -% b;
+        t[4i64 + i] = f +% e;
+        t[12i64 + i] = f -% e;
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        int32:dc = t[i * 4i64] +% 3i32;
+        int32:a = dc +% t[i * 4i64 + 3i64];
+        int32:b = t[i * 4i64 + 1i64] +% t[i * 4i64 + 2i64];
+        int32:e = t[i * 4i64 + 1i64] -% t[i * 4i64 + 2i64];
+        int32:f = dc -% t[i * 4i64 + 3i64];
+        out[i * 64i64] = (a +% b) >> 3i32;
+        out[i * 64i64 + 16i64] = (f +% e) >> 3i32;
+        out[i * 64i64 + 32i64] = (a -% b) >> 3i32;
+        out[i * 64i64 + 48i64] = (f -% e) >> 3i32;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Which subblocks around a macroblock have coefficients: four of Y, two of U, two of V, and the one of the DCs
+fixed int64:NEAR = 9i64;
+
+func:flag = int64(uint8:v) pure never fails { pass (is (v != 0u8) : 1i64 : 0i64); };
+
+// All coefficients of a macroblock: 16 subblocks of Y, then 4 of U and 4 of V, 16 numbers each. `coefs` is all zeros before. Gives
+// whether any is not 0.
+pub func:read_residuals = bool(Bools->:d, fixed uint8[]:src, fixed uint8[]:probs, Vp8Setup->:s, Block:m, uint8[]:above, uint8[]:left, int32[]:coefs, int32[]:dcs) never fails {
+    int64:g = m.segment;
+    bool:found = false;
+    int64:kind = 3i64;
+    int64:first = 0i64;
+    int64:i = 0i64;
+    if (!m.split) {
+        int64:n = raw read_coefs(d, src, probs, 1i64, (raw flag(above[8i64])) + (raw flag(left[8i64])), 0i64, s.y2_dc[g], s.y2_ac[g], dcs, 0i64);
+        above[8i64] = is (n > 0i64) : 1u8 : 0u8;
+        left[8i64] = above[8i64];
+        if (n > 0i64) {
+            found = true;
+            drop undo_walsh(dcs, coefs);
+            while (i < 16i64) decreases (16i64 - i) { dcs[i] = 0i32; i = i + 1i64; }
+        }
+        kind = 0i64;
+        first = 1i64;
+    }
+    i = 0i64;
+    while (i < 16i64) decreases (16i64 - i) {
+        int64:x = i & 3i64;
+        int64:y = i >> 2i64;
+        int64:n = raw read_coefs(d, src, probs, kind, (raw flag(above[x])) + (raw flag(left[y])), first, s.y_dc[g], s.y_ac[g], coefs, i * 16i64);
+        if (n > first) { found = true; }
+        above[x] = is (n > first) : 1u8 : 0u8;
+        left[y] = above[x];
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        int64:x = 4i64 + (i >> 2i64) * 2i64 + (i & 1i64);
+        int64:y = 4i64 + (i >> 2i64) * 2i64 + ((i >> 1i64) & 1i64);
+        int64:n = raw read_coefs(d, src, probs, 2i64, (raw flag(above[x])) + (raw flag(left[y])), 0i64, s.uv_dc[g], s.uv_ac[g], coefs, 256i64 + i * 16i64);
+        if (n > 0i64) { found = true; }
+        above[x] = is (n > 0i64) : 1u8 : 0u8;
+        left[y] = above[x];
+        i = i + 1i64;
+    }
+    pass found;
+};
+
+// --- Prediction ------------------------------------------------------------
+
+func:clip = uint8(int32:v) pure never fails { pass (is (v < 0i32) : 0u8 : (is (v > 255i32) : 255u8 : (v =>! uint8))); };
+
+func:by_20091 = int32(int32:a) pure never fails { pass (((a *% 20091i32) >> 16i32) +% a); };
+func:by_35468 = int32(int32:a) pure never fails { pass ((((a => int64) *% 35468i64) >> 16i64) =>! int32); };
+
+// Adds a subblock's residual to its prediction and clears the coefficients.
+func:add_residual = NIL(int32[]:c, int64:at, uint8[]:px, int64:to, int64:stride) never fails {
+    int32[16]:t = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        int32:a = c[at + i] +% c[at + i + 8i64];
+        int32:b = c[at + i] -% c[at + i + 8i64];
+        int32:e = (raw by_35468(c[at + i + 4i64])) -% (raw by_20091(c[at + i + 12i64]));
+        int32:f = (raw by_20091(c[at + i + 4i64])) +% (raw by_35468(c[at + i + 12i64]));
+        t[i * 4i64] = a +% f;
+        t[i * 4i64 + 1i64] = b +% e;
+        t[i * 4i64 + 2i64] = b -% e;
+        t[i * 4i64 + 3i64] = a -% f;
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < 16i64) decreases (16i64 - i) { c[at + i] = 0i32; i = i + 1i64; }
+    i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        int32:dc = t[i] +% 4i32;
+        int32:a = dc +% t[i + 8i64];
+        int32:b = dc -% t[i + 8i64];
+        int32:e = (raw by_35468(t[i + 4i64])) -% (raw by_20091(t[i + 12i64]));
+        int32:f = (raw by_20091(t[i + 4i64])) +% (raw by_35468(t[i + 12i64]));
+        uint8[]:row = px[(to + i * stride)...(to + i * stride + 4i64)];
+        row[0i64] = raw clip((row[0i64] => int32) +% ((a +% f) >> 3i32));
+        row[1i64] = raw clip((row[1i64] => int32) +% ((b +% e) >> 3i32));
+        row[2i64] = raw clip((row[2i64] => int32) +% ((b -% e) >> 3i32));
+        row[3i64] = raw clip((row[3i64] => int32) +% ((a -% f) >> 3i32));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:avg2 = uint8(int32:a, int32:b) pure never fails { pass (((a +% b +% 1i32) >> 1i32) =>! uint8); };
+func:avg3 = uint8(int32:a, int32:b, int32:c) pure never fails { pass (((a +% 2i32 *% b +% c +% 2i32) >> 2i32) =>! uint8); };
+
+// Each sample is what is above it, plus what is to the left, minus the corner.
+func:predict_tm = NIL(uint8[]:px, int64:at, int64:stride, int64:size) never fails {
+    int32:corner = px[at - stride - 1i64] => int32;
+    int64:y = 0i64;
+    while (y < size) decreases (size - y) {
+        int32:l = (px[at + y * stride - 1i64] => int32) -% corner;
+        int64:x = 0i64;
+        while (x < size) decreases (size - x) { px[at + y * stride + x] = raw clip((px[at - stride + x] => int32) +% l); x = x + 1i64; }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+// Predicts a square of 8 or 16 samples. Outside of the image the row above is 127 and the column to the left 129, but for the mean, which
+// takes only what is there.
+func:predict_square = NIL(uint8[]:px, int64:at, int64:stride, int64:size, int64:mode, bool:has_top, bool:has_left) never fails {
+    if (mode == TM_PRED) { drop predict_tm(px, at, stride, size); pass NIL; }
+    int64:y = 0i64;
+    if (mode == VE_PRED) {
+        while (y < size) decreases (size - y) { drop copy_bytes(px, at + y * stride, px, at - stride, size); y = y + 1i64; }
+        pass NIL;
+    }
+    if (mode == HE_PRED) {
+        while (y < size) decreases (size - y) {
+            uint8:v = px[at + y * stride - 1i64];
+            drop fill_bytes(px[(at + y * stride)...(at + y * stride + size)], v);
+            y = y + 1i64;
+        }
+        pass NIL;
+    }
+    int64:sum = 0i64;
+    int64:n = 0i64;
+    while (y < size) decreases (size - y) {
+        if (has_top) { sum = sum + (px[at - stride + y] => int64); n = n + 1i64; }
+        if (has_left) { sum = sum + (px[at + y * stride - 1i64] => int64); n = n + 1i64; }
+        y = y + 1i64;
+    }
+    uint8:mean = 128u8;
+    if (n > 0i64) { mean = ((sum + (n >> 1i64)) / n) =>! uint8; }
+    y = 0i64;
+    while (y < size) decreases (size - y) { drop fill_bytes(px[(at + y * stride)...(at + y * stride + size)], mean); y = y + 1i64; }
+    pass NIL;
+};
+
+// Predicts a subblock. The four samples to the upper right are at `corner`.
+func:predict_sub = NIL(uint8[]:px, int64:at, int64:stride, int64:mode, int64:corner) never fails {
+    if (mode == TM_PRED) { drop predict_tm(px, at, stride, 4i64); pass NIL; }
+    // The samples around it, from the lower left over the corner to the upper right: e[4] is the corner itself.
+    int32[13]:e = [px[at + 3i64 * stride - 1i64] => int32, px[at + 2i64 * stride - 1i64] => int32, px[at + stride - 1i64] => int32, px[at - 1i64] => int32,
+                   px[at - stride - 1i64] => int32, px[at - stride] => int32, px[at - stride + 1i64] => int32, px[at - stride + 2i64] => int32,
+                   px[at - stride + 3i64] => int32, px[corner] => int32, px[corner + 1i64] => int32, px[corner + 2i64] => int32, px[corner + 3i64] => int32];
+    uint8[16]:o = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    int64:y = 0i64;
+    int64:x = 0i64;
+    int64:i = 0i64;
+    pick (mode) {
+        (0i64) {                                                // DC
+            int32:sum = 4i32;
+            while (i < 4i64) decreases (4i64 - i) { sum = sum +% e[i] +% e[5i64 + i]; i = i + 1i64; }
+            i = 0i64;
+            while (i < 16i64) decreases (16i64 - i) { o[i] = (sum >> 3i32) =>! uint8; i = i + 1i64; }
+        },
+        (2i64) {                                                // straight down, smoothed
+            while (i < 16i64) decreases (16i64 - i) { x = i & 3i64; o[i] = raw avg3(e[4i64 + x], e[5i64 + x], e[6i64 + x]); i = i + 1i64; }
+        },
+        (3i64) {                                                // to the right, smoothed
+            while (i < 16i64) decreases (16i64 - i) {
+                y = i >> 2i64;
+                o[i] = raw avg3(e[4i64 - y], e[3i64 - y], e[is (y < 3i64) : (2i64 - y) : 0i64]);
+                i = i + 1i64;
+            }
+        },
+        (4i64) {                                                // down and to the left
+            while (i < 16i64) decreases (16i64 - i) {
+                x = 5i64 + (i & 3i64) + (i >> 2i64);
+                o[i] = raw avg3(e[x], e[x + 1i64], is (x < 11i64) : e[x + 2i64] : e[12i64]);
+                i = i + 1i64;
+            }
+        },
+        (5i64) {                                                // down and to the right
+            while (i < 16i64) decreases (16i64 - i) {
+                x = 4i64 + (i & 3i64) - (i >> 2i64);
+                o[i] = raw avg3(e[x - 1i64], e[x], e[x + 1i64]);
+                i = i + 1i64;
+            }
+        },
+        (6i64) {                                                // the diagonals between, each with samples between two or around one
+            o[0i64] = raw avg2(e[4i64], e[5i64]);  o[9i64] = o[0i64];
+            o[1i64] = raw avg2(e[5i64], e[6i64]);  o[10i64] = o[1i64];
+            o[2i64] = raw avg2(e[6i64], e[7i64]);  o[11i64] = o[2i64];
+            o[3i64] = raw avg2(e[7i64], e[8i64]);
+            o[12i64] = raw avg3(e[1i64], e[2i64], e[3i64]);
+            o[8i64] = raw avg3(e[2i64], e[3i64], e[4i64]);
+            o[4i64] = raw avg3(e[3i64], e[4i64], e[5i64]);  o[13i64] = o[4i64];
+            o[5i64] = raw avg3(e[4i64], e[5i64], e[6i64]);  o[14i64] = o[5i64];
+            o[6i64] = raw avg3(e[5i64], e[6i64], e[7i64]);  o[15i64] = o[6i64];
+            o[7i64] = raw avg3(e[6i64], e[7i64], e[8i64]);
+        },
+        (7i64) {
+            o[0i64] = raw avg2(e[5i64], e[6i64]);
+            o[1i64] = raw avg2(e[6i64], e[7i64]);  o[8i64] = o[1i64];
+            o[2i64] = raw avg2(e[7i64], e[8i64]);  o[9i64] = o[2i64];
+            o[3i64] = raw avg2(e[8i64], e[9i64]);  o[10i64] = o[3i64];
+            o[4i64] = raw avg3(e[5i64], e[6i64], e[7i64]);
+            o[5i64] = raw avg3(e[6i64], e[7i64], e[8i64]);  o[12i64] = o[5i64];
+            o[6i64] = raw avg3(e[7i64], e[8i64], e[9i64]);  o[13i64] = o[6i64];
+            o[7i64] = raw avg3(e[8i64], e[9i64], e[10i64]);  o[14i64] = o[7i64];
+            o[11i64] = raw avg3(e[9i64], e[10i64], e[11i64]);
+            o[15i64] = raw avg3(e[10i64], e[11i64], e[12i64]);
+        },
+        (8i64) {
+            o[0i64] = raw avg2(e[3i64], e[4i64]);  o[6i64] = o[0i64];
+            o[4i64] = raw avg2(e[2i64], e[3i64]);  o[10i64] = o[4i64];
+            o[8i64] = raw avg2(e[1i64], e[2i64]);  o[14i64] = o[8i64];
+            o[12i64] = raw avg2(e[0i64], e[1i64]);
+            o[3i64] = raw avg3(e[5i64], e[6i64], e[7i64]);
+            o[2i64] = raw avg3(e[4i64], e[5i64], e[6i64]);
+            o[1i64] = raw avg3(e[3i64], e[4i64], e[5i64]);  o[7i64] = o[1i64];
+            o[5i64] = raw avg3(e[2i64], e[3i64], e[4i64]);  o[11i64] = o[5i64];
+            o[9i64] = raw avg3(e[1i64], e[2i64], e[3i64]);  o[15i64] = o[9i64];
+            o[13i64] = raw avg3(e[0i64], e[1i64], e[2i64]);
+        },
+        (*) {
+            o[0i64] = raw avg2(e[3i64], e[2i64]);
+            o[1i64] = raw avg3(e[3i64], e[2i64], e[1i64]);
+            o[2i64] = raw avg2(e[2i64], e[1i64]);  o[4i64] = o[2i64];
+            o[3i64] = raw avg3(e[2i64], e[1i64], e[0i64]);  o[5i64] = o[3i64];
+            o[6i64] = raw avg2(e[1i64], e[0i64]);  o[8i64] = o[6i64];
+            o[7i64] = raw avg3(e[1i64], e[0i64], e[0i64]);  o[9i64] = o[7i64];
+            i = 10i64;
+            while (i < 16i64) decreases (16i64 - i) { o[i] = e[0i64] =>! uint8; i = i + 1i64; }
+        }
+    }
+    y = 0i64;
+    while (y < 4i64) decreases (4i64 - y) { drop copy_bytes(px, at + y * stride, o[0i64...16i64], y * 4i64, 4i64); y = y + 1i64; }
+    pass NIL;
+};
+
+// --- Loop filter -----------------------------------------------------------
+
+func:gap = int32(int32:a, int32:b) pure never fails { pass (is (a > b) : (a -% b) : (b -% a)); };
+func:to_s8 = int32(int32:v) pure never fails { pass (is (v < -128i32) : -128i32 : (is (v > 127i32) : 127i32 : v)); };
+func:to_s5 = int32(int32:v) pure never fails { pass (is (v < -16i32) : -16i32 : (is (v > 15i32) : 15i32 : v)); };
+
+// Smooths across an edge that lies before `at`, where the next sample is `step` further: for `count` places along it, `along` apart. The
+// samples on both sides change by little when they differ by little, up to the limits. `inner` is for the edges between subblocks.
+pub func:filter_edge = NIL(uint8[]:px, int64:at, int64:step, int64:along, int64:count, int32:limit_edge, int32:limit_in, int32:hev, bool:inner) never fails {
+    int64:i = 0i64;
+    int64:p = at;
+    while (i < count) decreases (count - i) {
+        int32:p1 = px[p - 2i64 * step] => int32;
+        int32:p0 = px[p - step] => int32;
+        int32:q0 = px[p] => int32;
+        int32:q1 = px[p + step] => int32;
+        if (4i32 *% (raw gap(p0, q0)) +% (raw gap(p1, q1)) <= limit_edge) {
+            int32:p3 = px[p - 4i64 * step] => int32;
+            int32:p2 = px[p - 3i64 * step] => int32;
+            int32:q2 = px[p + 2i64 * step] => int32;
+            int32:q3 = px[p + 3i64 * step] => int32;
+            bool:flat = ((raw gap(p3, p2)) <= limit_in) && ((raw gap(p2, p1)) <= limit_in) && ((raw gap(p1, p0)) <= limit_in)
+                     && ((raw gap(q3, q2)) <= limit_in) && ((raw gap(q2, q1)) <= limit_in) && ((raw gap(q1, q0)) <= limit_in);
+            if (flat) {
+                if (((raw gap(p1, p0)) > hev) || ((raw gap(q1, q0)) > hev)) {               // a real edge: only the two samples at it
+                    int32:a = 3i32 *% (q0 -% p0) +% (raw to_s8(p1 -% q1));
+                    px[p - step] = raw clip(p0 +% (raw to_s5((a +% 3i32) >> 3i32)));
+                    px[p] = raw clip(q0 -% (raw to_s5((a +% 4i32) >> 3i32)));
+                } else if (inner) {
+                    int32:a = 3i32 *% (q0 -% p0);
+                    int32:a1 = raw to_s5((a +% 4i32) >> 3i32);
+                    int32:a2 = raw to_s5((a +% 3i32) >> 3i32);
+                    int32:a3 = (a1 +% 1i32) >> 1i32;
+                    px[p - 2i64 * step] = raw clip(p1 +% a3);
+                    px[p - step] = raw clip(p0 +% a2);
+                    px[p] = raw clip(q0 -% a1);
+                    px[p + step] = raw clip(q1 -% a3);
+                } else {
+                    int32:a = raw to_s8(3i32 *% (q0 -% p0) +% (raw to_s8(p1 -% q1)));
+                    int32:a1 = (27i32 *% a +% 63i32) >> 7i32;
+                    int32:a2 = (18i32 *% a +% 63i32) >> 7i32;
+                    int32:a3 = (9i32 *% a +% 63i32) >> 7i32;
+                    px[p - 3i64 * step] = raw clip(p2 +% a3);
+                    px[p - 2i64 * step] = raw clip(p1 +% a2);
+                    px[p - step] = raw clip(p0 +% a1);
+                    px[p] = raw clip(q0 -% a1);
+                    px[p + step] = raw clip(q1 -% a2);
+                    px[p + 2i64 * step] = raw clip(q2 -% a3);
+                }
+            }
+        }
+        p = p + along;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The simple filter looks at two samples on each side and changes one. It is for luma alone.
+pub func:filter_simple = NIL(uint8[]:px, int64:at, int64:step, int64:along, int32:limit_edge) never fails {
+    int64:i = 0i64;
+    int64:p = at;
+    while (i < 16i64) decreases (16i64 - i) {
+        int32:p1 = px[p - 2i64 * step] => int32;
+        int32:p0 = px[p - step] => int32;
+        int32:q0 = px[p] => int32;
+        int32:q1 = px[p + step] => int32;
+        if (4i32 *% (raw gap(p0, q0)) +% (raw gap(p1, q1)) <= limit_edge) {
+            int32:a = 3i32 *% (q0 -% p0) +% (raw to_s8(p1 -% q1));
+            px[p - step] = raw clip(p0 +% (raw to_s5((a +% 3i32) >> 3i32)));
+            px[p] = raw clip(q0 -% (raw to_s5((a +% 4i32) >> 3i32)));
+        }
+        p = p + along;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- The planes ------------------------------------------------------------
+
+// Y, U and V one after the other. Each has a row above and a column to the left for what the prediction sees outside of the image, and Y four
+// columns more on the right.
+#[derive(Copy)]
+pub struct:Planes = { int64:mw; int64:mh; int64:y; int64:u; int64:v; int64:y_stride; int64:uv_stride; int64:size; };
+
+pub func:lay_planes = Planes(int64:w, int64:h) pure never fails {
+    int64:mw = (w + 15i64) >> 4i64;
+    int64:mh = (h + 15i64) >> 4i64;
+    int64:ys = mw * 16i64 + 5i64;
+    int64:cs = mw * 8i64 + 1i64;
+    int64:y_size = ys * (mh * 16i64 + 1i64);
+    int64:c_size = cs * (mh * 8i64 + 1i64);
+    // Where sample (0, 0) of each is
+    pass Planes{ mw: mw, mh: mh, y: ys + 1i64, u: y_size + cs + 1i64, v: y_size + c_size + cs + 1i64, y_stride: ys, uv_stride: cs, size: y_size + 2i64 * c_size };
+};
+
+func:frame_plane = NIL(uint8[]:px, int64:at, int64:stride, int64:rows) never fails {
+    drop fill_bytes(px[(at - stride - 1i64)...(at - 1i64)], 127u8);
+    int64:y = 0i64;
+    while (y < rows) decreases (rows - y) { px[at + y * stride - 1i64] = 129u8; y = y + 1i64; }
+    pass NIL;
+};
+
+// Predicts a macroblock and adds its residual.
+pub func:draw_block = NIL(uint8[]:px, Planes:l, int64:mx, int64:my, Block:m, bool:has_residual, int32[]:coefs) never fails {
+    int64:at = l.y + (my * l.y_stride + mx) * 16i64;
+    int64:i = 0i64;
+    if (m.split) {
+        while (i < 16i64) decreases (16i64 - i) {
+            int64:x = i & 3i64;
+            int64:to = at + (i >> 2i64) * 4i64 * l.y_stride + x * 4i64;
+            // To the upper right of the last column lies the macroblock above and to the right, for all four rows.
+            int64:corner = is (x == 3i64) : (at - l.y_stride + 16i64) : (to - l.y_stride + 4i64);
+            drop predict_sub(px, to, l.y_stride, m.sub[i], corner);
+            if (has_residual) { drop add_residual(coefs, i * 16i64, px, to, l.y_stride); }
+            i = i + 1i64;
+        }
+    } else {
+        drop predict_square(px, at, l.y_stride, 16i64, m.y_mode, my > 0i64, mx > 0i64);
+        while ((i < 16i64) && has_residual) decreases (16i64 - i) {
+            drop add_residual(coefs, i * 16i64, px, at + (i >> 2i64) * 4i64 * l.y_stride + (i & 3i64) * 4i64, l.y_stride);
+            i = i + 1i64;
+        }
+    }
+    int64:plane = 0i64;
+    while (plane < 2i64) decreases (2i64 - plane) {
+        int64:c = (is (plane == 0i64) : l.u : l.v) + (my * l.uv_stride + mx) * 8i64;
+        drop predict_square(px, c, l.uv_stride, 8i64, m.uv_mode, my > 0i64, mx > 0i64);
+        i = 0i64;
+        while ((i < 4i64) && has_residual) decreases (4i64 - i) {
+            drop add_residual(coefs, 256i64 + (plane * 4i64 + i) * 16i64, px, c + (i >> 1i64) * 4i64 * l.uv_stride + (i & 1i64) * 4i64, l.uv_stride);
+            i = i + 1i64;
+        }
+        plane = plane + 1i64;
+    }
+    pass NIL;
+};
+
+// The edges of a macroblock: the one to the left, those between its subblocks, the one above, and those between again. `how` is its segment
+// times four, plus 1 with subblock modes, plus 2 when the edges inside count.
+pub func:smooth_block = NIL(uint8[]:px, Planes:l, int64:mx, int64:my, Vp8Setup->:s, int64:how) never fails {
+    int64:i = (how >> 2i64) * 2i64 + (how & 1i64);
+    int32:edge = s.edge_limit[i] =>! int32;
+    int32:limit_in = s.inner_limit[i] =>! int32;
+    int32:hev = s.hev[i] =>! int32;
+    if (edge == 0i32) { pass NIL; }
+    int32:outer = 2i32 *% (edge +% 4i32) +% 1i32;
+    edge = 2i32 *% edge +% 1i32;
+    bool:inside = (how & 2i64) != 0i64;
+    int64:at = l.y + (my * l.y_stride + mx) * 16i64;
+    int64:u = l.u + (my * l.uv_stride + mx) * 8i64;
+    int64:v = l.v + (my * l.uv_stride + mx) * 8i64;
+    int64:turn = 0i64;
+    while (turn < 2i64) decreases (2i64 - turn) {                // first across the columns, then across the rows
+        bool:first = turn == 0i64;
+        int64:step = is (first) : 1i64 : l.y_stride;
+        int64:along = is (first) : l.y_stride : 1i64;
+        int64:c_step = is (first) : 1i64 : l.uv_stride;
+        int64:c_along = is (first) : l.uv_stride : 1i64;
+        bool:has_edge = is (first) : (mx > 0i64) : (my > 0i64);
+        int64:k = 4i64;
+        if (s.simple_filter) {
+            if (has_edge) { drop filter_simple(px, at, step, along, outer); }
+            while ((k < 16i64) && inside) decreases (16i64 - k) { drop filter_simple(px, at + k * step, step, along, edge); k = k + 4i64; }
+        } else {
+            if (has_edge) {
+                drop filter_edge(px, at, step, along, 16i64, outer, limit_in, hev, false);
+                drop filter_edge(px, u, c_step, c_along, 8i64, outer, limit_in, hev, false);
+                drop filter_edge(px, v, c_step, c_along, 8i64, outer, limit_in, hev, false);
+            }
+            if (inside) {
+                while (k < 16i64) decreases (16i64 - k) { drop filter_edge(px, at + k * step, step, along, 16i64, edge, limit_in, hev, true); k = k + 4i64; }
+                drop filter_edge(px, u + 4i64 * c_step, c_step, c_along, 8i64, edge, limit_in, hev, true);
+                drop filter_edge(px, v + 4i64 * c_step, c_step, c_along, 8i64, edge, limit_in, hev, true);
+            }
+        }
+        turn = turn + 1i64;
+    }
+    pass NIL;
+};
+
+// All macroblocks of a frame into the planes.
+pub func:vp8_planes = ImgStatus(fixed uint8[]:data, Vp8Head:head, Planes:l, uint8[]:px) never fails {
+    int64:first_end = 10i64 + head.first_len;
+    if (first_end > data.len) { pass ImgStatus.ErrTruncatedData; }
+    buffer:probs = buffer_new(1056i64);
+    drop copy_bytes(probs[0i64...1056i64], 0i64, COEF_DEFAULT[0i64...1056i64], 0i64, 1056i64);
+    Bools:d = raw bools_from(10i64, first_end);
+    Vp8Setup:s = raw read_setup(@d, data, probs[0i64...1056i64]);
+    if (d.over) { pass ImgStatus.ErrTruncatedData; }
+
+    // The coefficients of row y are in partition y modulo their number. All but the last say how long they are.
+    List<Bools>:part = raw filled(8i64, d);
+    int64:at = first_end + 3i64 * (s.partitions - 1i64);
+    if (at > data.len) { pass ImgStatus.ErrTruncatedData; }
+    int64:i = 0i64;
+    while (i < s.partitions) decreases (s.partitions - i) {
+        int64:stop = data.len;
+        if (i < s.partitions - 1i64) {
+            Cursor:c = raw cursor_at(first_end + 3i64 * i);
+            stop = at + (raw le24(@c, data));
+            if (stop > data.len) { stop = data.len; }
+        }
+        part[i] = raw bools_from(at, stop);
+        at = stop;
+        i = i + 1i64;
+    }
+
+    drop frame_plane(px, l.y, l.y_stride, l.mh * 16i64);
+    drop frame_plane(px, l.u, l.uv_stride, l.mh * 8i64);
+    drop frame_plane(px, l.v, l.uv_stride, l.mh * 8i64);
+    buffer:modes = buffer_new(l.mw * 4i64);                     // of the subblocks above
+    buffer:near = buffer_new(l.mw * NEAR);                      // which of them have coefficients
+    buffer:left_modes = buffer_new(4i64);
+    buffer:left_near = buffer_new(NEAR);
+    buffer:how = buffer_new(l.mw * l.mh);                       // for the filter
+    List<int32>:coefs = raw filled(384i64, 0i32);
+    List<int32>:dcs = raw filled(16i64, 0i32);
+    int64:my = 0i64;
+    while (my < l.mh) decreases (l.mh - my) {
+        Bools:tokens = part[my & (s.partitions - 1i64)];
+        drop fill_bytes(left_modes[0i64...4i64], 0u8);
+        drop fill_bytes(left_near[0i64...NEAR], 0u8);
+        int64:mx = 0i64;
+        while (mx < l.mw) decreases (l.mw - mx) {
+            Block:m = raw read_block(@d, data, @s, modes[(mx * 4i64)...(mx * 4i64 + 4i64)], left_modes[0i64...4i64]);
+            bool:has_residual = false;
+            uint8[]:above = near[(mx * NEAR)...(mx * NEAR + NEAR)];
+            if (!m.skip) {
+                has_residual = raw read_residuals(@tokens, data, probs[0i64...1056i64], @s, m, above, left_near[0i64...NEAR], coefs[0i64...384i64], dcs[0i64...16i64]);
+            } else {
+                // The flag of the DCs stays when the macroblock has none of these
+                drop fill_bytes(above[0i64...8i64], 0u8);
+                drop fill_bytes(left_near[0i64...8i64], 0u8);
+                if (!m.split) { above[8i64] = 0u8; left_near[8i64] = 0u8; }
+            }
+            drop draw_block(px, l, mx, my, m, has_residual, coefs[0i64...384i64]);
+            how[my * l.mw + mx] = (m.segment * 4i64 + (is (m.split) : 1i64 : 0i64) + (is (m.split || has_residual) : 2i64 : 0i64)) =>! uint8;
+            mx = mx + 1i64;
+        }
+        if (d.over || tokens.over) { pass ImgStatus.ErrTruncatedData; }
+        part[my & (s.partitions - 1i64)] = tokens;
+        // Beyond the right edge the last sample of the row goes on, for the macroblocks below.
+        int64:end_of_row = l.y + (my * 16i64 + 15i64) * l.y_stride + l.mw * 16i64;
+        uint8:last = px[end_of_row - 1i64];
+        drop fill_bytes(px[end_of_row...(end_of_row + 4i64)], last);
+        my = my + 1i64;
+    }
+    // The prediction has used the samples as they were. Now the edges are smoothed, in the same order.
+    my = 0i64;
+    while ((my < l.mh) && (s.filter_level > 0i64)) decreases (l.mh - my) {
+        int64:mx = 0i64;
+        while (mx < l.mw) decreases (l.mw - mx) { drop smooth_block(px, l, mx, my, @s, how[my * l.mw + mx] => int64); mx = mx + 1i64; }
+        my = my + 1i64;
+    }
+    pass ImgStatus.Ok;
+};
+
+// --- Alpha -----------------------------------------------------------------
+
+// The ALPH chunk: a byte that says how, then a plane as it is or as the green of a VP8L image. Each sample is stored as the difference to
+// its neighbours. Fills `a` with w x h samples, or answers false when the chunk is damaged.
+pub func:alpha_plane = bool(fixed uint8[]:data, int64:w, int64:h, uint8[]:a, Budget->:b) never fails {
+    int64:n = w * h;
+    if (data.len < 1i64) { pass false; }
+    int64:how = data[0i64] => int64;
+    int64:packing = how & 3i64;
+    int64:filter = (how >> 2i64) & 3i64;
+    if ((packing > 1i64) || (((how >> 4i64) & 3i64) > 1i64) || ((how >> 6i64) > 1i64)) { pass false; }
+    int64:i = 0i64;
+    if (packing == 0i64) {
+        if (data.len - 1i64 < n) { pass false; }
+        drop copy_bytes(a, 0i64, data, 1i64, n);
+    } else {
+        Pixels:p = raw vp8l_pixels(data, raw low_bits_from(1i64), w, h, b);
+        if (p.status != ImgStatus.Ok) { pass false; }
+        while (i < n) decreases (n - i) { a[i] = p.px[i * 4i64 + 1i64]; i = i + 1i64; }
+        drop refund(b, n * 4i64);
+    }
+    int64:y = 0i64;
+    while ((y < h) && (filter > 0i64)) decreases (h - y) {
+        int64:row = y * w;
+        int64:x = 0i64;
+        while (x < w) decreases (w - x) {
+            int32:l = is (x > 0i64) : (a[row + x - 1i64] => int32) : 0i32;
+            int32:t = is (y > 0i64) : (a[row + x - w] => int32) : 0i32;
+            int32:v = l;                                            // to the left, and in the first row always
+            if ((y > 0i64) && ((x == 0i64) || (filter == 2i64))) { v = t; }
+            else if ((y > 0i64) && (filter == 3i64)) { v = (raw clip(l +% t -% (a[row + x - w - 1i64] => int32))) => int32; }
+            a[row + x] = (((a[row + x] => int32) +% v) & 255i32) =>! uint8;
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass true;
+};
+
+// --- Pixels ----------------------------------------------------------------
+
+func:six = uint32(int32:v) pure never fails { pass (is (v < 0i32) : 0u32 : (is (v > 16383i32) : 255u32 : ((v >> 6i32) =>! uint32))); };
+
+// BT.601 with 16 to 235, in the arithmetic of libwebp
+func:yuv_pixel = uint32(int32:y, int32:u, int32:v) pure never fails {
+    int32:l = (y *% 19077i32) >> 8i32;
+    uint32:r = raw six(l +% ((v *% 26149i32) >> 8i32) -% 14234i32);
+    uint32:g = raw six(l -% ((u *% 6419i32) >> 8i32) -% ((v *% 13320i32) >> 8i32) +% 8708i32);
+    uint32:b = raw six(l +% ((u *% 33050i32) >> 8i32) -% 17685i32);
+    pass (r | (g << 8u32) | (b << 16u32) | 4278190080u32);
+};
+
+// Row y at the size of the image. Chroma has half the samples: each pixel gets 9 parts of the nearest, 3 of the two beside it and one of the one
+// across. `chroma` has room for two rows of w + 2.
+pub func:yuv_row = NIL(fixed uint8[]:px, Planes:l, int64:w, int64:h, int64:y, uint8[]:chroma, uint8[]:row, int64:x0) never fails {
+    int64:cw = (w + 1i64) >> 1i64;
+    int64:ch = (h + 1i64) >> 1i64;
+    int64:near = y >> 1i64;
+    int64:far = is ((y & 1i64) == 0i64) : (near - 1i64) : (near + 1i64);
+    if ((far < 0i64) || (far >= ch)) { far = near; }
+    int64:half = w + 2i64;
+    int64:plane = 0i64;
+    while (plane < 2i64) decreases (2i64 - plane) {
+        int64:base = is (plane == 0i64) : l.u : l.v;
+        fixed uint8[]:a = px[(base + near * l.uv_stride)...(base + near * l.uv_stride + cw)];
+        fixed uint8[]:b = px[(base + far * l.uv_stride)...(base + far * l.uv_stride + cw)];
+        uint8[]:out = chroma[(plane * half)...(plane * half + half)];
+        int32:here = 3i32 *% (a[0i64] => int32) +% (b[0i64] => int32);
+        int32:left = here;
+        int64:x = 0i64;
+        while (x < cw) decreases (cw - x) {
+            int32:right = here;
+            if (x + 1i64 < cw) { right = 3i32 *% (a[x + 1i64] => int32) +% (b[x + 1i64] => int32); }
+            out[2i64 * x] = ((3i32 *% here +% left +% 8i32) >> 4i32) =>! uint8;
+            out[2i64 * x + 1i64] = ((3i32 *% here +% right +% 8i32) >> 4i32) =>! uint8;
+            left = here;
+            here = right;
+            x = x + 1i64;
+        }
+        plane = plane + 1i64;
+    }
+    fixed uint8[]:luma = px[(l.y + y * l.y_stride)...(l.y + y * l.y_stride + w)];
+    int64:x = 0i64;
+    while (x < w) decreases (w - x) {
+        drop store_le32(row, (x0 + x) * 4i64, raw yuv_pixel(luma[x] => int32, chroma[x] => int32, chroma[half + x] => int32));
+        x = x + 1i64;
+    }
+    pass NIL;
+};
+
+// All rows of the canvas. `alpha` is empty for an opaque image.
+func:lossy_rows = NIL(fixed uint8[]:px, Planes:l, fixed uint8[]:alpha, Area:at, RowSink->:k) never fails {
+    int64:row_len = k.w * 4i64;
+    int64:chroma_len = 2i64 * (at.w + 2i64);
+    buffer:row = buffer_new(row_len);
+    buffer:chroma = buffer_new(chroma_len);
+    int64:y = 0i64;
+    while (y < k.h) decreases (k.h - y) {
+        drop fill_bytes(row[0i64...row_len], 0u8);
+        int64:iy = y - at.y;
+        if ((iy >= 0i64) && (iy < at.h)) {
+            drop yuv_row(px, l, at.w, at.h, iy, chroma[0i64...chroma_len], row[0i64...row_len], at.x);
+            int64:x = 0i64;
+            while ((x < at.w) && (alpha.len > 0i64)) decreases (at.w - x) { row[(at.x + x) * 4i64 + 3i64] = alpha[iy * at.w + x]; x = x + 1i64; }
+        }
+        drop sink_row8(k, y, row[0i64...row_len]);
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+// An image of the size of `at`, with its alpha if there is any, onto the canvas of the sink. What lies outside of it is transparent.
+pub func:vp8_decode = ImgStatus(fixed uint8[]:data, fixed uint8[]:alpha, Area:at, RowSink->:k, Budget->:b) never fails {
+    Vp8Head:head = raw vp8_header(data);
+    if (head.status != ImgStatus.Ok) { pass head.status; }
+    if ((head.w != at.w) || (head.h != at.h)) { pass ImgStatus.ErrInvalidDimensions; }
+    Planes:l = raw lay_planes(at.w, at.h);
+    int64:cost = l.size + k.w * 4i64 + at.w * 2i64 + l.mw * 13i64 + l.mw * l.mh + 4096i64;
+    if (!(raw charge(b, cost))) { pass ImgStatus.ErrQuotaExceeded; }
+    if (!(raw spend(b, l.size))) { pass ImgStatus.ErrTickBudgetExceeded; }
+    buffer:px = buffer_new(l.size);
+    ImgStatus:s = raw vp8_planes(data, head, l, px[0i64...l.size]);
+    if (s != ImgStatus.Ok) { pass s; }
+    if (alpha.len > 0i64) {
+        int64:n = at.w * at.h;
+        if (!(raw charge(b, n))) { pass ImgStatus.ErrQuotaExceeded; }
+        buffer:a = buffer_new(n);
+        if (!(raw alpha_plane(alpha, at.w, at.h, a[0i64...n], b))) { pass ImgStatus.ErrCorruptData; }
+        drop lossy_rows(px[0i64...l.size], l, a[0i64...n], at, k);
+        drop refund(b, n);
+    } else {
+        drop lossy_rows(px[0i64...l.size], l, alpha[0i64...0i64], at, k);
+    }
+    drop refund(b, cost);
+    pass ImgStatus.Ok;
+};

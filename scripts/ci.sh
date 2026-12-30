@@ -61,6 +61,9 @@ step "WP-14 animated PNG (AT-IMG-11)" python3 -B tests/wp14_apng.py
 step "WP-15, WP-16 GIF (AT-IMG-12)" python3 -B tests/wp15_gif.py
 step "WP-17 blocks of JPEG: transform, tables, bits (AT-IMG-13)" python3 -B tests/wp17_jpeg_block.py
 step "WP-18, WP-19 JPEG (AT-IMG-14)" python3 -B tests/wp18_jpeg.py
+step "WP-20 lossless WebP (AT-IMG-15)" python3 -B tests/wp20_webp_lossless.py
+step "WP-21 lossy WebP (AT-IMG-16)" python3 -B tests/wp21_webp_lossy.py
+step "WP-22 extended and animated WebP (AT-IMG-16)" python3 -B tests/wp22_webp_container.py
 step "row sink: orientation, reduction and formats" python3 -B tests/wp23_sink.py
 if (( has_nikos )); then
     step "proofs: every codec with a file of any bytes" python3 -B tests/proofs.py

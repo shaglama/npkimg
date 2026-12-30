@@ -1,0 +1,252 @@
+mod:webp_vp8_riff;
+
+// WebP files (RFC 9649): the RIFF container with stills, alpha, animations and metadata around the two codecs.
+use "../session/row_sink.npk".*;
+use "../session/anim_canvas.npk".{Area, Blend, Disposal, FrameHead, inside, no_frame};
+use "../session/byte_cursor.npk".*;
+use "./webp_vp8l.npk".*;
+use "./webp_vp8.npk".*;
+use "./exif.npk".*;
+
+// Chunk types as little-endian numbers
+fixed int64:LOSSY    = 540561494i64;            // "VP8 "
+fixed int64:LOSSLESS = 1278758998i64;           // "VP8L"
+fixed int64:EXTENDED = 1480085590i64;           // "VP8X"
+fixed int64:ALPHA    = 1213221953i64;           // "ALPH"
+fixed int64:ANIM     = 1296649793i64;
+fixed int64:ANMF     = 1179471425i64;
+fixed int64:ICCP     = 1346585417i64;
+fixed int64:EXIF     = 1179211845i64;
+fixed int64:MAX_ICC  = 4194304i64;
+
+// The coded image of a file or a frame: one codec's data, and for the lossy one perhaps alpha.
+#[derive(Copy)]
+pub struct:WebpImage = { int64:kind; int64:at; int64:len; int64:alpha_at; int64:alpha_len; };
+fixed WebpImage:NO_CODED = WebpImage{ kind: 0i64, at: 0i64, len: 0i64, alpha_at: 0i64, alpha_len: 0i64 };
+
+#[derive(Copy)]
+pub struct:WebpInfo = {
+    ImgStatus:status;
+    int64:w; int64:h;                           // of the canvas
+    bool:has_alpha;
+    WebpImage:image;                            // of a still
+    int64:icc_at; int64:icc_len;
+    int64:orientation;
+    int64:frames;                               // 0 for a still
+    int64:loops;
+    int64:start;                                // the first ANMF chunk
+};
+
+pub func:webp_error = WebpInfo(ImgStatus:s) pure never fails {
+    pass WebpInfo{ status: s, w: 0i64, h: 0i64, has_alpha: false, image: NO_CODED, icc_at: 0i64, icc_len: 0i64, orientation: 1i64, frames: 0i64,
+                   loops: 1i64, start: 0i64 };
+};
+
+// A chunk is padded to an even length. `whole` is false when the file ends before it does.
+#[derive(Copy)]
+struct:Riff = { int64:kind; int64:at; int64:len; int64:next; bool:whole; };
+
+func:riff_at = Riff(fixed uint8[]:src, int64:pos) never fails {
+    Cursor:c = raw cursor_at(pos);
+    int64:kind = raw le32(@c, src);
+    int64:len = raw le32(@c, src);
+    if (c.short) { pass Riff{ kind: 0i64, at: src.len, len: 0i64, next: src.len, whole: false }; }
+    bool:whole = len <= src.len - c.pos;
+    pass Riff{ kind: kind, at: c.pos, len: (is (whole) : len : (src.len - c.pos)), next: (is (whole) : (c.pos + len + (len & 1i64)) : src.len), whole: whole };
+};
+
+// The size that the coded image itself has, and whether it can have transparent pixels
+#[derive(Copy)]
+struct:Coded = { ImgStatus:status; int64:w; int64:h; bool:has_alpha; };
+
+func:coded_size = Coded(fixed uint8[]:src, WebpImage:m) never fails {
+    if ((m.at > src.len) || (m.len > src.len - m.at)) { pass Coded{ status: ImgStatus.ErrTruncatedData, w: 0i64, h: 0i64, has_alpha: false }; }
+    if (m.kind == LOSSLESS) {
+        Vp8lHead:l = raw vp8l_header(src[m.at...(m.at + m.len)]);
+        pass Coded{ status: l.status, w: l.w, h: l.h, has_alpha: l.has_alpha };
+    }
+    Vp8Head:y = raw vp8_header(src[m.at...(m.at + m.len)]);
+    pass Coded{ status: y.status, w: y.w, h: y.h, has_alpha: m.alpha_len > 0i64 };
+};
+
+// The coded image among the chunks from `pos` to `stop`. Others are skipped.
+func:find_image = WebpImage(fixed uint8[]:src, int64:pos, int64:stop) never fails {
+    WebpImage:m = NO_CODED;
+    int64:at = pos;
+    while (at < stop) decreases (stop - at) {
+        Riff:k = raw riff_at(src[0i64...stop], at);
+        if (k.kind == ALPHA) { m.alpha_at = k.at; m.alpha_len = k.len; }
+        if ((k.kind == LOSSY) || (k.kind == LOSSLESS)) {
+            m.kind = k.kind;
+            m.at = k.at;
+            m.len = k.len;
+            if (k.kind == LOSSLESS) { m.alpha_len = 0i64; }                     // it has its own
+            pass m;
+        }
+        if (k.kind == ANMF) { break; }
+        at = is (k.next > at) : k.next : stop;
+    }
+    pass NO_CODED;
+};
+
+pub func:webp_parse = WebpInfo(fixed uint8[]:file) never fails {
+    if (file.len < 12i64) { pass (raw webp_error(ImgStatus.ErrTruncatedHeader)); }
+    if ((!(raw starts_with(file, 0i64, "RIFF"))) || (!(raw starts_with(file, 8i64, "WEBP")))) { pass (raw webp_error(ImgStatus.ErrUnknownFormat)); }
+    Cursor:c = raw cursor_at(4i64);
+    int64:size = 8i64 + (raw le32(@c, file));
+    int64:stop = is (size < file.len) : size : file.len;
+    fixed uint8[]:src = file[0i64...stop];
+    Riff:k = raw riff_at(src, 12i64);
+    WebpInfo:p = raw webp_error(ImgStatus.Ok);
+    if ((k.kind == LOSSY) || (k.kind == LOSSLESS)) {
+        p.image = WebpImage{ kind: k.kind, at: k.at, len: k.len, alpha_at: 0i64, alpha_len: 0i64 };
+        Coded:own = raw coded_size(src, p.image);
+        if (own.status != ImgStatus.Ok) { pass (raw webp_error(own.status)); }
+        p.w = own.w;
+        p.h = own.h;
+        p.has_alpha = own.has_alpha;
+        pass p;
+    }
+    if (k.kind != EXTENDED) { pass (raw webp_error(is (k.kind == 0i64) : ImgStatus.ErrTruncatedHeader : ImgStatus.ErrInvalidHeader)); }
+    c = raw cursor_at(k.at);
+    int64:flags = raw u8(@c, src);
+    discard(raw le24(@c, src));
+    p.w = 1i64 + (raw le24(@c, src));
+    p.h = 1i64 + (raw le24(@c, src));
+    if (c.short || (k.len < 10i64)) { pass (raw webp_error(ImgStatus.ErrTruncatedHeader)); }
+    if (p.w * p.h > 4294967295i64) { pass (raw webp_error(ImgStatus.ErrInvalidDimensions)); }
+    p.has_alpha = (flags & 16i64) != 0i64;
+    bool:moving = (flags & 2i64) != 0i64;
+    int64:at = k.next;
+    while (at < src.len) decreases (src.len - at) {
+        k = raw riff_at(src, at);
+        if (k.kind == ICCP) { if (k.whole && (p.icc_len == 0i64)) { p.icc_at = k.at; p.icc_len = k.len; } }
+        else if (k.kind == EXIF) { if (k.whole) { p.orientation = raw exif_orientation(src[k.at...(k.at + k.len)]); } }
+        else if (k.kind == ANIM) { if (k.len >= 6i64) { p.loops = (src[k.at + 4i64] => int64) + (src[k.at + 5i64] => int64) * 256i64; } }
+        else if ((k.kind == ANMF) && moving) {
+            if (p.frames == 0i64) { p.start = at; }
+            if (k.len >= 16i64) { p.frames = p.frames + 1i64; }
+        } else if (((k.kind == LOSSY) || (k.kind == LOSSLESS) || (k.kind == ALPHA)) && (!moving) && (p.image.kind == 0i64)) {
+            p.image = raw find_image(src, at, src.len);
+        }
+        at = is (k.next > at) : k.next : src.len;
+    }
+    if (p.image.kind != 0i64) {
+        // The canvas of a still is its image.
+        Coded:own = raw coded_size(src, p.image);
+        if (own.status != ImgStatus.Ok) { pass (raw webp_error(own.status)); }
+        if ((own.w != p.w) || (own.h != p.h)) { pass (raw webp_error(ImgStatus.ErrInvalidDimensions)); }
+        p.has_alpha = p.has_alpha || own.has_alpha;
+    }
+    pass p;
+};
+
+pub func:webp_head = ImageHead(fixed uint8[]:src) never fails {
+    WebpInfo:p = raw webp_parse(src);
+    if (p.status != ImgStatus.Ok) { pass (raw bad_head(p.status, ImgFormat.Webp)); }
+    ImageHead:h = raw head_of(ImgStatus.Ok, ImgFormat.Webp, p.w, p.h, 8i64, is (p.has_alpha) : 4i64 : 3i64, p.has_alpha);
+    h.info.is_animated = p.frames > 1i64;
+    h.orientation = is (p.frames > 0i64) : 1i64 : p.orientation;
+    if (p.icc_len > 0i64) { h.color_flags = COLOR_NOT_CONVERTED | COLOR_HAS_ICC; }
+    pass h;
+};
+
+pub func:webp_icc = buffer(fixed uint8[]:src, Budget->:b) never fails {
+    WebpInfo:p = raw webp_parse(src);
+    if ((p.icc_len < 128i64) || (p.icc_len > MAX_ICC) || (!(raw charge(b, p.icc_len)))) { pass buffer_new(0i64); }
+    buffer:out = buffer_new(p.icc_len);
+    drop copy_bytes(out[0i64...p.icc_len], 0i64, src, p.icc_at, p.icc_len);
+    pass out;
+};
+
+// --- Pixels ----------------------------------------------------------------
+
+// Hands w x h pixels to the sink, whose first pixel is pixel (x0, y0) of a larger canvas or 0. `at` is where the image is on it. What lies
+// outside of it is transparent.
+func:lossless_rows = NIL(fixed uint8[]:px, Area:at, RowSink->:k) never fails {
+    int64:n = k.w * 4i64;
+    buffer:row = buffer_new(n);
+    int64:y = 0i64;
+    while (y < k.h) decreases (k.h - y) {
+        drop fill_bytes(row[0i64...n], 0u8);
+        int64:iy = y - at.y;
+        if ((iy >= 0i64) && (iy < at.h)) {
+            int64:x = 0i64;
+            while (x < at.w) decreases (at.w - x) {
+                uint32:p = raw load_le32(px, (iy * at.w + x) * 4i64);                  // blue is the lowest byte
+                drop store_le32(row[0i64...n], (at.x + x) * 4i64, (p & 4278255360u32) | ((p >> 16u32) & 255u32) | ((p & 255u32) << 16u32));
+                x = x + 1i64;
+            }
+        }
+        drop sink_row8(k, y, row[0i64...n]);
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+// Decodes an image of the size of `at` onto the canvas of the sink.
+pub func:decode_coded = ImgStatus(fixed uint8[]:src, WebpImage:m, Area:at, RowSink->:k, Budget->:b) never fails {
+    Coded:own = raw coded_size(src, m);
+    if (own.status != ImgStatus.Ok) { pass own.status; }
+    if ((own.w != at.w) || (own.h != at.h) || (!(raw inside(at, k.w, k.h)))) { pass ImgStatus.ErrFrameOutsideCanvas; }
+    if (!(raw charge(b, k.w * 4i64))) { pass ImgStatus.ErrQuotaExceeded; }
+    if (m.kind == LOSSLESS) {
+        fixed uint8[]:data = src[m.at...(m.at + m.len)];
+        Pixels:p = raw vp8l_pixels(data, (raw vp8l_header(data)).from, at.w, at.h, b);
+        if (p.status != ImgStatus.Ok) { pass p.status; }
+        drop lossless_rows(p.px[0i64...(at.w * at.h * 4i64)], at, k);
+        pass ImgStatus.Ok;
+    }
+    pass (raw vp8_decode(src[m.at...(m.at + m.len)], src[m.alpha_at...(m.alpha_at + m.alpha_len)], at, k, b));
+};
+
+// A still, or the first frame of an animation on its canvas.
+pub func:webp_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
+    WebpInfo:p = raw webp_parse(src);
+    if (p.status != ImgStatus.Ok) { pass p.status; }
+    if ((k.w != p.w) || (k.h != p.h)) { pass ImgStatus.ErrInvalidArgument; }
+    if (p.frames > 0i64) {
+        FrameHead:f = raw webp_frame(src, p.w, p.h, p.start);
+        if (f.status != ImgStatus.Ok) { pass f.status; }
+        pass (raw decode_coded(src, raw find_image(src, f.data, f.extra), f.area, k, b));
+    }
+    if (p.image.kind == 0i64) { pass ImgStatus.ErrTruncatedData; }
+    pass (raw decode_coded(src, p.image, Area{ x: 0i64, y: 0i64, w: p.w, h: p.h }, k, b));
+};
+
+// --- Animation -------------------------------------------------------------
+
+// The next ANMF chunk at or after `pos`. Its chunks lie from `data` to `extra`.
+pub func:webp_frame = FrameHead(fixed uint8[]:src, int64:w, int64:h, int64:pos) never fails {
+    int64:at = pos;
+    while (at < src.len) decreases (src.len - at) {
+        Riff:k = raw riff_at(src, at);
+        if ((k.kind == ANMF) && (k.len >= 16i64)) {
+            Cursor:c = raw cursor_at(k.at);
+            FrameHead:f = raw no_frame(ImgStatus.Ok);
+            f.area.x = 2i64 * (raw le24(@c, src));
+            f.area.y = 2i64 * (raw le24(@c, src));
+            f.area.w = 1i64 + (raw le24(@c, src));
+            f.area.h = 1i64 + (raw le24(@c, src));
+            f.delay_ms = raw le24(@c, src);
+            int64:flags = raw u8(@c, src);
+            if (!(raw inside(f.area, w, h))) { pass (raw no_frame(ImgStatus.ErrFrameOutsideCanvas)); }
+            f.disposal = is ((flags & 1i64) == 1i64) : Disposal.Clear : Disposal.Keep;
+            f.blend = is ((flags & 2i64) == 2i64) : Blend.Replace : Blend.Over;
+            f.data = k.at + 16i64;
+            f.extra = k.at + k.len;
+            f.next = k.next;
+            f.is_last = false;
+            pass f;
+        }
+        at = is (k.next > at) : k.next : src.len;
+    }
+    pass (raw no_frame(ImgStatus.ErrTruncatedData));
+};
+
+pub func:webp_frame_decode = ImgStatus(fixed uint8[]:src, FrameHead:f, RowSink->:k, Budget->:b) never fails {
+    if ((f.data > f.extra) || (f.extra > src.len)) { pass ImgStatus.ErrTruncatedData; }
+    WebpImage:m = raw find_image(src, f.data, f.extra);
+    if (m.kind == 0i64) { pass ImgStatus.ErrTruncatedData; }
+    pass (raw decode_coded(src, m, Area{ x: 0i64, y: 0i64, w: k.w, h: k.h }, k, b));
+};

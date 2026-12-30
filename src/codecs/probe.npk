@@ -9,6 +9,7 @@ use "./jpeg_exif.npk".{jpeg_head};
 use "./netpbm_tga.npk".{netpbm_head, tga_head};
 use "./png_apng.npk".{png_head};
 use "./qoi.npk".{qoi_head};
+use "./webp_vp8_riff.npk".{webp_head};
 
 // Whether the bytes begin with `mark`, or are the beginning of it.
 func:begins = bool(fixed uint8[]:src, int64:at, string:mark) never fails {
@@ -58,6 +59,7 @@ pub func:codec_head = ImageHead(ImgFormat:f, fixed uint8[]:src, int64:target) ne
         (ImgFormat.Png)    { pass (raw png_head(src)); },
         (ImgFormat.Gif)    { pass (raw gif_head(src)); },
         (ImgFormat.Jpeg)   { pass (raw jpeg_head(src)); },
+        (ImgFormat.Webp)   { pass (raw webp_head(src)); },
         (*)                { pass (raw bad_head(ImgStatus.ErrUnsupportedFormat, f)); }
     }
 };

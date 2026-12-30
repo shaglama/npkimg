@@ -18,6 +18,7 @@ use "../codecs/jpeg_exif.npk".*;
 use "../codecs/netpbm_tga.npk".*;
 use "../codecs/png_apng.npk".*;
 use "../codecs/qoi.npk".*;
+use "../codecs/webp_vp8_riff.npk".*;
 
 func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, int64:target, RowSink->:k, Budget->:b) never fails {
     pick (f) {
@@ -30,6 +31,7 @@ func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, int64:target, RowS
         (ImgFormat.Png)    { pass (raw png_decode(src, k, b)); },
         (ImgFormat.Gif)    { pass (raw gif_decode(src, k, b)); },
         (ImgFormat.Jpeg)   { pass (raw jpeg_decode(src, k, b)); },
+        (ImgFormat.Webp)   { pass (raw webp_decode(src, k, b)); },
         (*)                { pass ImgStatus.ErrUnsupportedFormat; }
     }
 };
@@ -39,6 +41,7 @@ func:codec_icc = buffer(ImgFormat:f, fixed uint8[]:src, int64:target, Budget->:b
     pick (f) {
         (ImgFormat.Png) { pass (raw png_icc(src, b)); },
         (ImgFormat.Jpeg) { pass (raw jpeg_icc(src, b)); },
+        (ImgFormat.Webp) { pass (raw webp_icc(src, b)); },
         (ImgFormat.Ico) { pass (raw icon_icc(src, target, b)); },
         (ImgFormat.Cur) { pass (raw icon_icc(src, target, b)); },
         (*)             { pass buffer_new(0i64); }
@@ -116,6 +119,11 @@ func:codec_motion = Motion(ImgFormat:f, fixed uint8[]:src) never fails {
         pass Motion{ status: ImgStatus.Ok, cell: is (p.depth == 16i64) : 8i64 : 4i64, frames: a.frames, loops: p.plays, head: p.data + 8i64,
                      start: a.start, restores: a.restores };
     }
+    if (f == ImgFormat.Webp) {
+        WebpInfo:p = raw webp_parse(src);
+        if ((p.status != ImgStatus.Ok) || (p.frames <= 1i64)) { still.status = p.status; pass still; }
+        pass Motion{ status: ImgStatus.Ok, cell: 4i64, frames: p.frames, loops: p.loops, head: p.start, start: p.start, restores: false };
+    }
     if (f == ImgFormat.Gif) {
         GifInfo:g = raw gif_parse(src);
         if ((g.status != ImgStatus.Ok) || (g.frames <= 1i64)) { still.status = g.status; pass still; }
@@ -128,12 +136,14 @@ func:codec_motion = Motion(ImgFormat:f, fixed uint8[]:src) never fails {
 func:codec_frame = FrameHead(AnimState:a, fixed uint8[]:src, int64:pos) never fails {
     if (a.format == ImgFormat.Png) { pass (raw png_frame(src, raw png_parse(src[0i64...a.head]), pos)); }
     if (a.format == ImgFormat.Gif) { pass (raw gif_frame(src, raw gif_canvas(src, a.w, a.h), pos)); }
+    if (a.format == ImgFormat.Webp) { pass (raw webp_frame(src, a.w, a.h, pos)); }
     pass (raw no_frame(ImgStatus.ErrUnsupportedFormat));
 };
 
 func:codec_frame_decode = ImgStatus(AnimState:a, fixed uint8[]:src, FrameHead:f, RowSink->:k, Budget->:b) never fails {
     if (a.format == ImgFormat.Png) { pass (raw png_frame_decode(src, raw png_parse(src[0i64...a.head]), f, k, b)); }
     if (a.format == ImgFormat.Gif) { pass (raw gif_frame_decode(src, raw gif_canvas(src, a.w, a.h), f, k, b)); }
+    if (a.format == ImgFormat.Webp) { pass (raw webp_frame_decode(src, f, k, b)); }
     pass ImgStatus.ErrUnsupportedFormat;
 };
 

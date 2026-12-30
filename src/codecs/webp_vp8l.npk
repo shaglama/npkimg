@@ -1,0 +1,655 @@
+mod:webp_vp8l;
+
+// VP8L, the lossless codec of WebP (RFC 9649, section 3). A pixel is a word with alpha in the highest byte, then red, green and blue.
+use "../contracts/errors.npk".*;
+use "../session/img_session.npk".*;
+use "../session/byte_cursor.npk".*;
+
+fixed uint32:BLACK = 4278190080u32;
+
+// --- Bits, the lowest of each byte first ------------------------------------
+
+// Behind the end come zeros, and `fed` counts them.
+#[derive(Copy)]
+pub struct:LowBits = { uint64:bits; int64:count; int64:at; int64:fed; };
+
+pub func:low_bits_from = LowBits(int64:at) pure never fails { pass LowBits{ bits: 0u64, count: 0i64, at: at, fed: 0i64 }; };
+
+// Whether more has been read than there was.
+pub func:low_ran_out = bool(LowBits->:r) never fails { pass (r.count < r.fed); };
+
+// At least 32 bits
+func:low_refill = NIL(LowBits->:r, fixed uint8[]:src) never fails {
+    if (r.count >= 32i64) { pass NIL; }
+    uint64:shift = (r.count & 63i64) =>! uint64;
+    if ((r.at >= 0i64) && (src.len - r.at >= 4i64)) {
+        r.bits = r.bits | (((raw load_le32(src, r.at)) => uint64) << shift);
+        r.at = r.at + 4i64;
+        r.count = r.count + 32i64;
+        pass NIL;
+    }
+    while (r.count < 32i64) decreases (32i64 - r.count) {
+        if ((r.at >= 0i64) && (r.at < src.len)) {
+            r.bits = r.bits | ((src[r.at] => uint64) << ((r.count & 63i64) =>! uint64));
+            r.at = r.at + 1i64;
+        } else { r.fed = r.fed + 8i64; }
+        r.count = r.count + 8i64;
+    }
+    pass NIL;
+};
+
+// n bits, 0 to 24
+pub func:low_take = int64(LowBits->:r, fixed uint8[]:src, int64:n) never fails {
+    drop low_refill(r, src);
+    int64:v = (r.bits & ((1u64 << ((n & 31i64) =>! uint64)) -% 1u64)) =>! int64;
+    r.bits = r.bits >> ((n & 31i64) =>! uint64);
+    r.count = r.count - n;
+    pass v;
+};
+
+// --- Prefix codes ----------------------------------------------------------
+
+// A table has a word with the bits of its first level, at most 8, and then its entries. An entry has the bits that a code takes in its low
+// four bits, and above bit 5 its symbol. With bit 4 set it leads to a table of the second level instead: the low four bits are the bits
+// that one answers, and above bit 5 is how far it is from the first.
+fixed int64:ROOT = 8i64;
+fixed int64:LONGEST = 15i64;
+fixed uint32:DEEPER = 16u32;
+fixed int64:GREEN_SYMBOLS = 280i64;             // 256 values and 24 lengths. The colour cache adds up to 2048 more
+fixed int64:MOST_SYMBOLS = 2328i64;
+
+// The most entries that complete codes of up to 15 bits can need: for green by the bits of the cache, and for 256 and 40 symbols. These are
+// the numbers of libwebp, found with zlib's program "enough".
+fixed int64[12]:GREEN_ROOM = [654i64, 656i64, 658i64, 662i64, 670i64, 686i64, 718i64, 782i64, 912i64, 1168i64, 1680i64, 2704i64];
+fixed int64:COLOR_ROOM = 630i64;
+fixed int64:DISTANCE_ROOM = 410i64;
+
+// Words for the five tables of a group: green and lengths, red, blue, alpha, distances.
+pub func:group_words = int64(int64:cache_bits) never fails { pass (GREEN_ROOM[cache_bits & 15i64] + 3i64 * COLOR_ROOM + DISTANCE_ROOM + 5i64); };
+
+// Where the table of kind k begins in a group
+func:table_at = int64(int64:cache_bits, int64:k) never fails {
+    if (k == 0i64) { pass 0i64; }
+    pass (GREEN_ROOM[cache_bits & 15i64] + 1i64 + (k - 1i64) * (COLOR_ROOM + 1i64));
+};
+
+func:put = NIL(uint8[]:cells, int64:i, uint32:v) never fails { drop store_le32(cells, i * 4i64, v); pass NIL; };
+
+func:reversed = int64(int64:code, int64:n) never fails {
+    int64:v = code;
+    int64:out = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { out = (out << 1i64) | (v & 1i64); v = v >> 1i64; i = i + 1i64; }
+    pass out;
+};
+
+// Writes the table for the code lengths of some symbols into `cells`, which is all the room it has. The lengths have to use up all codes, or
+// else be a single one, which then takes no bits. That is checked before anything is written: with fewer or more codes than fit, a table
+// would be larger than its room (CVE-2023-4863). False when the lengths are no code.
+pub func:build_table = bool(uint8[]:cells, fixed uint8[]:lens) never fails {
+    int64[16]:count = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    int64:used = 0i64;
+    int64:only = 0i64;
+    int64:longest = 0i64;
+    int64:i = 0i64;
+    while (i < lens.len) decreases (lens.len - i) {
+        int64:n = lens[i] => int64;
+        if (n > LONGEST) { pass false; }
+        if (n > 0i64) {
+            count[n] = count[n] + 1i64;
+            used = used + 1i64;
+            only = i;
+            if (n > longest) { longest = n; }
+        }
+        i = i + 1i64;
+    }
+    if (used == 0i64) { pass false; }
+    if (used == 1i64) {
+        drop put(cells, 0i64, 0u32);
+        drop put(cells, 1i64, (only << 5i64) =>! uint32);
+        pass true;
+    }
+    int64:free = 1i64;
+    int64:n = 1i64;
+    while (n <= LONGEST) decreases (LONGEST - n) {
+        free = free * 2i64 - count[n];
+        if (free < 0i64) { pass false; }
+        n = n + 1i64;
+    }
+    if (free != 0i64) { pass false; }
+
+    int64:root = is (longest < ROOT) : longest : ROOT;
+    int64:room = cells.len >> 2i64;
+    int64:size = 1i64 + (1i64 << root);         // words written so far
+    drop put(cells, 0i64, root =>! uint32);
+    // Codes go up with their length, and among those of one length with the symbol.
+    int64:code = 0i64;
+    int64:below = -1i64;                        // the first 8 bits of the codes in the second-level table at hand
+    int64:deep = 0i64;                          // where that is, and its bits
+    int64:deep_bits = 0i64;
+    n = 1i64;
+    while (n <= longest) decreases (longest - n) {
+        int64:left = count[n];
+        i = 0i64;
+        while ((i < lens.len) && (left > 0i64)) decreases (lens.len - i) {
+            if ((lens[i] => int64) == n) {
+                left = left - 1i64;
+                int64:key = raw reversed(code, n);
+                if (n <= root) {
+                    int64:at = key;
+                    while (at < (1i64 << root)) decreases ((1i64 << root) - at) {
+                        drop put(cells, 1i64 + at, ((i << 5i64) | n) =>! uint32);
+                        at = at + (1i64 << n);
+                    }
+                } else {
+                    int64:front = code >> (n - ROOT);
+                    if (front != below) {
+                        // As many bits as the codes that share this front need
+                        below = front;
+                        int64:gap = (1i64 << (n - ROOT)) - (left + 1i64);
+                        int64:m = n;
+                        while ((gap > 0i64) && (m < longest)) decreases (longest - m) { m = m + 1i64; gap = gap * 2i64 - count[m]; }
+                        deep_bits = m - ROOT;
+                        deep = size;
+                        size = size + (1i64 << deep_bits);
+                        if (size > room) { pass false; }                        // never, or the numbers above are wrong
+                        drop put(cells, 1i64 + (key & 255i64), (((deep - 1i64) << 5i64) =>! uint32) | DEEPER | (deep_bits =>! uint32));
+                    }
+                    int64:at = key >> ROOT;
+                    while (at < (1i64 << deep_bits)) decreases ((1i64 << deep_bits) - at) {
+                        drop put(cells, deep + at, ((i << 5i64) | (n - ROOT)) =>! uint32);
+                        at = at + (1i64 << (n - ROOT));
+                    }
+                }
+                code = code + 1i64;
+            }
+            i = i + 1i64;
+        }
+        code = code << 1i64;
+        n = n + 1i64;
+    }
+    pass true;
+};
+
+// The next symbol of the table that begins at word `at`. Call low_refill first: it takes at most 15 bits.
+func:symbol_of = int64(LowBits->:r, fixed uint8[]:cells, int64:at) never fails {
+    uint64:root = ((raw load_le32(cells, at * 4i64)) & 15u32) => uint64;
+    int64:first = at + 1i64;
+    uint32:e = raw load_le32(cells, (first + ((r.bits & ((1u64 << root) -% 1u64)) =>! int64)) * 4i64);
+    if ((e & DEEPER) != 0u32) {
+        r.bits = r.bits >> 8u64;
+        r.count = r.count - 8i64;
+        uint64:more = (e & 15u32) => uint64;
+        e = raw load_le32(cells, (first + ((e >> 5u32) => int64) + ((r.bits & ((1u64 << more) -% 1u64)) =>! int64)) * 4i64);
+    }
+    r.bits = r.bits >> ((e & 15u32) => uint64);
+    r.count = r.count - ((e & 15u32) => int64);
+    pass ((e >> 5u32) => int64);
+};
+
+fixed int64[19]:LENGTH_ORDER = [17i64, 18i64, 0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 16i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64];
+
+// Reads the lengths of a code for `n` symbols and writes its table into `cells`.
+pub func:read_code = bool(LowBits->:r, fixed uint8[]:src, int64:n, uint8[]:lens, uint8[]:cells) never fails {
+    drop fill_bytes(lens[0i64...n], 0u8);
+    if ((raw low_take(r, src, 1i64)) == 1i64) {                             // one or two symbols, named outright
+        int64:two = raw low_take(r, src, 1i64);
+        int64:a = raw low_take(r, src, is ((raw low_take(r, src, 1i64)) == 1i64) : 8i64 : 1i64);
+        if (a >= n) { pass false; }
+        lens[a] = 1u8;
+        if (two == 1i64) {
+            int64:b = raw low_take(r, src, 8i64);
+            if (b >= n) { pass false; }
+            lens[b] = 1u8;
+        }
+        pass (raw build_table(cells, lens[0i64...n]));
+    }
+    uint8[19]:small = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    int64:many = 4i64 + (raw low_take(r, src, 4i64));
+    int64:i = 0i64;
+    while (i < many) decreases (many - i) { small[LENGTH_ORDER[i]] = (raw low_take(r, src, 3i64)) =>! uint8; i = i + 1i64; }
+    if (!(raw build_table(cells, small[0i64...19i64]))) { pass false; }         // for a while: it is the smallest of all
+    int64:symbols = n;                                                      // how many of the small code follow
+    if ((raw low_take(r, src, 1i64)) == 1i64) {
+        int64:width = 2i64 + 2i64 * (raw low_take(r, src, 3i64));
+        symbols = 2i64 + (raw low_take(r, src, width));
+        if (symbols > n) { pass false; }
+    }
+    int64:before = 8i64;
+    i = 0i64;
+    while ((i < n) && (symbols > 0i64)) decreases symbols {
+        symbols = symbols - 1i64;
+        drop low_refill(r, src);
+        int64:s = raw symbol_of(r, cells, 0i64);
+        if (s < 16i64) {
+            lens[i] = s =>! uint8;
+            i = i + 1i64;
+            if (s != 0i64) { before = s; }
+        } else {
+            int64:times = 0i64;
+            if (s == 16i64)      { times = 3i64 + (raw low_take(r, src, 2i64)); }
+            else if (s == 17i64) { times = 3i64 + (raw low_take(r, src, 3i64)); }
+            else                 { times = 11i64 + (raw low_take(r, src, 7i64)); }
+            if (times > n - i) { pass false; }
+            while (times > 0i64) decreases times { lens[i] = (is (s == 16i64) : before : 0i64) =>! uint8; i = i + 1i64; times = times - 1i64; }
+        }
+    }
+    pass (raw build_table(cells, lens[0i64...n]));
+};
+
+// --- Pixels ----------------------------------------------------------------
+
+// Distances from 1 to 120 are places nearby: the upper half of a byte is how many rows up, and 8 less the lower half how far to the
+// left.
+fixed uint8[120]:NEAR = [
+    24u8, 7u8, 23u8, 25u8, 40u8, 6u8, 39u8, 41u8, 22u8, 26u8, 38u8, 42u8, 56u8, 5u8, 55u8, 57u8, 21u8, 27u8, 54u8, 58u8, 37u8, 43u8, 72u8, 4u8, 71u8,
+    73u8, 20u8, 28u8, 53u8, 59u8, 70u8, 74u8, 36u8, 44u8, 88u8, 69u8, 75u8, 52u8, 60u8, 3u8, 87u8, 89u8, 19u8, 29u8, 86u8, 90u8, 35u8, 45u8, 68u8,
+    76u8, 85u8, 91u8, 51u8, 61u8, 104u8, 2u8, 103u8, 105u8, 18u8, 30u8, 102u8, 106u8, 34u8, 46u8, 84u8, 92u8, 67u8, 77u8, 101u8, 107u8, 50u8, 62u8,
+    120u8, 1u8, 119u8, 121u8, 83u8, 93u8, 17u8, 31u8, 100u8, 108u8, 66u8, 78u8, 118u8, 122u8, 33u8, 47u8, 117u8, 123u8, 49u8, 63u8, 99u8, 109u8, 82u8,
+    94u8, 0u8, 116u8, 124u8, 65u8, 79u8, 16u8, 32u8, 98u8, 110u8, 48u8, 115u8, 125u8, 81u8, 95u8, 64u8, 114u8, 126u8, 97u8, 111u8, 80u8, 113u8, 127u8,
+    96u8, 112u8
+];
+
+// A length or a distance: small ones are the symbol itself, larger ones have more bits behind it.
+func:prefix_value = int64(LowBits->:r, fixed uint8[]:src, int64:symbol) never fails {
+    if (symbol < 4i64) { pass (symbol + 1i64); }
+    int64:extra = ((symbol - 2i64) >> 1i64) & 31i64;
+    pass (((2i64 + (symbol & 1i64)) << extra) + (raw low_take(r, src, extra)) + 1i64);
+};
+
+func:near_distance = int64(int64:code, int64:w) never fails {
+    if (code > 120i64) { pass (code - 120i64); }
+    int64:c = NEAR[code - 1i64] => int64;
+    int64:d = (c >> 4i64) * w + 8i64 - (c & 15i64);
+    pass (is (d < 1i64) : 1i64 : d);
+};
+
+func:cache_slot = int64(uint32:p, int64:bits) pure never fails { pass (((p *% 506832829u32) >> ((32i64 - bits) =>! uint32)) => int64); };
+
+// What decides which five codes a pixel has. Without `bits` it is one group for all.
+#[derive(Copy)]
+pub struct:Groups = { int64:bits; int64:w; };
+
+func:group_at = int64(fixed uint8[]:map, Groups:g, int64:x, int64:y) never fails {
+    if (g.bits == 0i64) { pass 0i64; }
+    pass (((raw load_le32(map, ((y >> g.bits) * g.w + (x >> g.bits)) * 4i64)) >> 8u32) & 65535u32) => int64;
+};
+
+// w x h pixels of literals, copies and colours from the cache. `cells` has the tables of all groups.
+pub func:coded_pixels = ImgStatus(LowBits->:r, fixed uint8[]:src, int64:w, int64:h, fixed uint8[]:cells, int64:cache_bits,
+                              fixed uint8[]:map, Groups:groups, uint8[]:px) never fails {
+    int64:total = w * h;
+    int64:cache_size = is (cache_bits > 0i64) : (1i64 << cache_bits) : 0i64;
+    buffer:cache = buffer_new(8192i64);
+    int64:mask = (1i64 << groups.bits) - 1i64;
+    int64:words = raw group_words(cache_bits);
+    int64[5]:part = [raw table_at(cache_bits, 0i64), raw table_at(cache_bits, 1i64), raw table_at(cache_bits, 2i64), raw table_at(cache_bits, 3i64), raw table_at(cache_bits, 4i64)];
+    int64:t = 0i64;
+    int64:x = 0i64;
+    int64:y = 0i64;
+    int64:pos = 0i64;
+    bool:moved = true;                          // the place has changed by more than one pixel
+    while (pos < total) decreases (total - pos) {
+        if (moved || ((x & mask) == 0i64)) { t = (raw group_at(map, groups, x, y)) * words; moved = false; }
+        drop low_refill(r, src);
+        int64:g = raw symbol_of(r, cells, t + part[0i64]);
+        int64:n = 1i64;
+        if (g < 256i64) {
+            int64:red = raw symbol_of(r, cells, t + part[1i64]);
+            drop low_refill(r, src);
+            int64:blue = raw symbol_of(r, cells, t + part[2i64]);
+            int64:alpha = raw symbol_of(r, cells, t + part[3i64]);
+            uint32:p = ((alpha << 24i64) | (red << 16i64) | (g << 8i64) | blue) =>! uint32;
+            drop store_le32(px, pos * 4i64, p);
+            if (cache_size > 0i64) { drop store_le32(cache[0i64...8192i64], (raw cache_slot(p, cache_bits)) * 4i64, p); }
+        } else if (g < GREEN_SYMBOLS) {
+            n = raw prefix_value(r, src, g - 256i64);
+            drop low_refill(r, src);
+            int64:d = raw near_distance(raw prefix_value(r, src, raw symbol_of(r, cells, t + part[4i64])), w);
+            if ((d > pos) || (n > total - pos)) { pass (is (raw low_ran_out(r)) : ImgStatus.ErrTruncatedData : ImgStatus.ErrCorruptData); }
+            int64:i = 0i64;
+            while (i < n) decreases (n - i) {
+                uint32:p = raw load_le32(px, (pos + i - d) * 4i64);
+                drop store_le32(px, (pos + i) * 4i64, p);
+                if (cache_size > 0i64) { drop store_le32(cache[0i64...8192i64], (raw cache_slot(p, cache_bits)) * 4i64, p); }
+                i = i + 1i64;
+            }
+            moved = true;
+        } else {
+            int64:slot = g - GREEN_SYMBOLS;
+            if (slot >= cache_size) { pass ImgStatus.ErrCorruptData; }
+            uint32:p = raw load_le32(cache[0i64...8192i64], slot * 4i64);
+            drop store_le32(px, pos * 4i64, p);
+            drop store_le32(cache[0i64...8192i64], (raw cache_slot(p, cache_bits)) * 4i64, p);
+        }
+        pos = pos + n;
+        x = x + n;
+        if (x >= w) {
+            if (raw low_ran_out(r)) { pass ImgStatus.ErrTruncatedData; }
+            y = y + x / w;
+            x = x % w;
+        }
+    }
+    pass (is (raw low_ran_out(r)) : ImgStatus.ErrTruncatedData : ImgStatus.Ok);
+};
+
+// The bits of a colour cache, or 0 without one. -1 for a number that the format forbids.
+func:read_cache_bits = int64(LowBits->:r, fixed uint8[]:src) never fails {
+    if ((raw low_take(r, src, 1i64)) == 0i64) { pass 0i64; }
+    int64:bits = raw low_take(r, src, 4i64);
+    pass (is ((bits < 1i64) || (bits > 11i64)) : -1i64 : bits);
+};
+
+// The codes of all groups. `cells` has group_words for each.
+pub func:read_groups = ImgStatus(LowBits->:r, fixed uint8[]:src, int64:groups, int64:cache_bits, uint8[]:cells) never fails {
+    buffer:lens = buffer_new(MOST_SYMBOLS);
+    int64[5]:sizes = [GREEN_SYMBOLS + (is (cache_bits > 0i64) : (1i64 << cache_bits) : 0i64), 256i64, 256i64, 256i64, 40i64];
+    int64[5]:rooms = [GREEN_ROOM[cache_bits & 15i64] + 1i64, COLOR_ROOM + 1i64, COLOR_ROOM + 1i64, COLOR_ROOM + 1i64, DISTANCE_ROOM + 1i64];
+    int64:at = 0i64;
+    int64:i = 0i64;
+    while (i < groups) decreases (groups - i) {
+        int64:k = 0i64;
+        while (k < 5i64) decreases (5i64 - k) {
+            if (!(raw read_code(r, src, sizes[k], lens[0i64...MOST_SYMBOLS], cells[(at * 4i64)...((at + rooms[k]) * 4i64)]))) {
+                pass (is (raw low_ran_out(r)) : ImgStatus.ErrTruncatedData : ImgStatus.ErrInvalidHuffmanTable);
+            }
+            at = at + rooms[k];
+            k = k + 1i64;
+        }
+        if (raw low_ran_out(r)) { pass ImgStatus.ErrTruncatedData; }
+        i = i + 1i64;
+    }
+    pass ImgStatus.Ok;
+};
+
+pub struct:Pixels = { ImgStatus:status; buffer:px; };
+
+func:no_pixels = Pixels(ImgStatus:s) never fails { pass Pixels{ status: s, px: buffer_new(0i64) }; };
+
+// An image that serves another: the tiles of a transform, a palette, or the map of the groups. It has one group of codes.
+pub func:small_image = Pixels(LowBits->:r, fixed uint8[]:src, int64:w, int64:h, Budget->:b) never fails {
+    if (!(raw charge(b, w * h * 4i64))) { pass (raw no_pixels(ImgStatus.ErrQuotaExceeded)); }
+    int64:cache_bits = raw read_cache_bits(r, src);
+    if (cache_bits < 0i64) { pass (raw no_pixels(ImgStatus.ErrCorruptData)); }
+    int64:room = (raw group_words(cache_bits)) * 4i64;
+    if (!(raw charge(b, room))) { pass (raw no_pixels(ImgStatus.ErrQuotaExceeded)); }
+    buffer:cells = buffer_new(room);
+    ImgStatus:s = raw read_groups(r, src, 1i64, cache_bits, cells[0i64...room]);
+    drop refund(b, room);
+    if (s != ImgStatus.Ok) { pass (raw no_pixels(s)); }
+    buffer:px = buffer_new(w * h * 4i64);
+    buffer:map = buffer_new(0i64);
+    s = raw coded_pixels(r, src, w, h, cells[0i64...room], cache_bits, map[0i64...0i64], Groups{ bits: 0i64, w: 0i64 }, px[0i64...(w * h * 4i64)]);
+    pass Pixels{ status: s, px: move(px) };
+};
+
+// --- Transforms ------------------------------------------------------------
+
+fixed int64:PREDICT = 0i64;
+fixed int64:CROSS = 1i64;
+fixed int64:SUBTRACT_GREEN = 2i64;
+fixed int64:PALETTE = 3i64;
+
+func:tiles = int64(int64:n, int64:bits) pure never fails { pass ((n + (1i64 << bits) - 1i64) >> bits); };
+
+func:add = uint32(uint32:a, uint32:b) pure never fails {
+    pass ((((a & 4278255360u32) +% (b & 4278255360u32)) & 4278255360u32) | (((a & 16711935u32) +% (b & 16711935u32)) & 16711935u32));
+};
+func:mean = uint32(uint32:a, uint32:b) pure never fails { pass ((a & b) +% (((a ^ b) & 4278124286u32) >> 1u32)); };
+func:part = int32(uint32:p, uint32:shift) pure never fails { pass (((p >> (shift & 31u32)) & 255u32) =>! int32); };
+func:clamped = uint32(int32:v, uint32:shift) pure never fails { pass (((is (v < 0i32) : 0i32 : (is (v > 255i32) : 255i32 : v)) =>! uint32) << (shift & 31u32)); };
+func:distance = int32(int32:v) pure never fails { pass (is (v < 0i32) : (0i32 -% v) : v); };
+
+// Left or top, whichever is nearer to left + top - corner
+func:select = uint32(uint32:l, uint32:t, uint32:c) never fails {
+    int32:sum = 0i32;
+    uint32:s = 0u32;
+    while (s < 32u32) decreases ((32u32 - s) => int64) {
+        int32:corner = raw part(c, s);
+        sum = sum +% (raw distance((raw part(l, s)) -% corner)) -% (raw distance((raw part(t, s)) -% corner));
+        s = s + 8u32;
+    }
+    pass (is (sum <= 0i32) : t : l);
+};
+
+func:clamp_full = uint32(uint32:l, uint32:t, uint32:c) never fails {
+    uint32:out = 0u32;
+    uint32:s = 0u32;
+    while (s < 32u32) decreases ((32u32 - s) => int64) { out = out | (raw clamped((raw part(l, s)) +% (raw part(t, s)) -% (raw part(c, s)), s)); s = s + 8u32; }
+    pass out;
+};
+
+func:clamp_half = uint32(uint32:l, uint32:t, uint32:c) never fails {
+    uint32:m = raw mean(l, t);
+    uint32:out = 0u32;
+    uint32:s = 0u32;
+    while (s < 32u32) decreases ((32u32 - s) => int64) {
+        int32:a = raw part(m, s);
+        out = out | (raw clamped(a +% (a -% (raw part(c, s))) / 2i32, s));
+        s = s + 8u32;
+    }
+    pass out;
+};
+
+func:predicted = uint32(int64:mode, uint32:l, uint32:t, uint32:tr, uint32:tl) never fails {
+    pick (mode) {
+        (1i64)  { pass l; },
+        (2i64)  { pass t; },
+        (3i64)  { pass tr; },
+        (4i64)  { pass tl; },
+        (5i64)  { pass (raw mean(raw mean(l, tr), t)); },
+        (6i64)  { pass (raw mean(l, tl)); },
+        (7i64)  { pass (raw mean(l, t)); },
+        (8i64)  { pass (raw mean(tl, t)); },
+        (9i64)  { pass (raw mean(t, tr)); },
+        (10i64) { pass (raw mean(raw mean(l, tl), raw mean(t, tr))); },
+        (11i64) { pass (raw select(l, t, tl)); },
+        (12i64) { pass (raw clamp_full(l, t, tl)); },
+        (13i64) { pass (raw clamp_half(l, t, tl)); },
+        (*)     { pass BLACK; }
+    }
+};
+
+// Adds to each pixel what its tile predicts from its neighbours. For the last pixel of a row the one to the upper right is the first of its
+// own row, which lies there in memory.
+pub func:undo_predict = NIL(uint8[]:px, int64:w, int64:h, fixed uint8[]:modes, int64:bits) never fails {
+    int64:across = raw tiles(w, bits);
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        int64:row = y * w * 4i64;
+        int64:up = row - w * 4i64;
+        uint32:l = BLACK;
+        uint32:tl = BLACK;
+        int64:mode = 0i64;
+        int64:x = 0i64;
+        while (x < w) decreases (w - x) {
+            uint32:p = raw load_le32(px, row + x * 4i64);
+            uint32:q = l;
+            if (y > 0i64) {
+                uint32:t = raw load_le32(px, up + x * 4i64);
+                if (x == 0i64) { q = t; }
+                else {
+                    if ((x == 1i64) || ((x & ((1i64 << bits) - 1i64)) == 0i64)) {
+                        mode = ((raw load_le32(modes, ((y >> bits) * across + (x >> bits)) * 4i64)) >> 8u32) => int64 & 15i64;
+                    }
+                    q = raw predicted(mode, l, t, raw load_le32(px, up + x * 4i64 + 4i64), tl);
+                }
+                tl = t;
+            }
+            l = raw add(p, q);
+            drop store_le32(px, row + x * 4i64, l);
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+func:signed8 = int32(uint32:v) pure never fails { pass (((v << 24u32) =>! int32) >> 24i32); };
+
+// Red and blue were stored as their difference to a multiple of green, and blue also to one of red.
+pub func:undo_cross = NIL(uint8[]:px, int64:w, int64:h, fixed uint8[]:factors, int64:bits) never fails {
+    int64:across = raw tiles(w, bits);
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        int32:green_red = 0i32;
+        int32:green_blue = 0i32;
+        int32:red_blue = 0i32;
+        int64:x = 0i64;
+        while (x < w) decreases (w - x) {
+            if ((x & ((1i64 << bits) - 1i64)) == 0i64) {
+                uint32:f = raw load_le32(factors, ((y >> bits) * across + (x >> bits)) * 4i64);
+                green_red = raw signed8(f);
+                green_blue = raw signed8(f >> 8u32);
+                red_blue = raw signed8(f >> 16u32);
+            }
+            int64:at = (y * w + x) * 4i64;
+            uint32:p = raw load_le32(px, at);
+            int32:g = raw signed8(p >> 8u32);
+            uint32:red = ((p >> 16u32) +% (((green_red *% g) >> 5i32) =>! uint32)) & 255u32;
+            uint32:blue = (p +% (((green_blue *% g) >> 5i32) =>! uint32) +% (((red_blue *% (raw signed8(red))) >> 5i32) =>! uint32)) & 255u32;
+            drop store_le32(px, at, (p & 4278255360u32) | (red << 16u32) | blue);
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:undo_subtract = NIL(uint8[]:px, int64:n) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:p = raw load_le32(px, i * 4i64);
+        uint32:g = (p >> 8u32) & 255u32;
+        drop store_le32(px, i * 4i64, (p & 4278255360u32) | (((p & 16711935u32) +% (g *% 65537u32)) & 16711935u32));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Green is an index, or up to eight of them in one pixel. The rows get wider, so this goes from the last pixel to the first.
+pub func:undo_palette = NIL(uint8[]:px, int64:w, int64:h, fixed uint8[]:colors, int64:bits) never fails {
+    int64:packed = raw tiles(w, bits);
+    int64:size = 8i64 >> bits;
+    int64:n = w * h;
+    int64:y = h;
+    while (y > 0i64) decreases y {
+        y = y - 1i64;
+        int64:x = w;
+        while (x > 0i64) decreases x {
+            x = x - 1i64;
+            uint32:p = raw load_le32(px, (y * packed + (x >> bits)) * 4i64);
+            int64:index = (((p >> 8u32) & 255u32) => int64) >> ((x & ((1i64 << bits) - 1i64)) * size) & ((1i64 << size) - 1i64);
+            drop store_le32(px, (y * w + x) * 4i64, raw load_le32(colors, index * 4i64));
+        }
+    }
+    pass NIL;
+};
+
+// One more than the largest number in the map
+pub func:count_groups = int64(fixed uint8[]:map) never fails {
+    int64:count = 1i64;
+    int64:n = map.len >> 2i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:g = (((raw load_le32(map, i * 4i64)) >> 8u32) & 65535u32) => int64;
+        if (g >= count) { count = g + 1i64; }
+        i = i + 1i64;
+    }
+    pass count;
+};
+
+// The image that begins at `at`, without the header that a VP8L chunk has: the alpha of a lossy image is stored like this. The pixels are
+// charged to the budget.
+pub func:vp8l_pixels = Pixels(fixed uint8[]:src, LowBits:from, int64:w, int64:h, Budget->:b) never fails {
+    if (!((raw charge(b, w * h * 4i64)) && (raw spend(b, w * h)))) { pass (raw no_pixels(ImgStatus.ErrQuotaExceeded)); }
+    LowBits:r = from;
+    int64[4]:kinds = [0i64, 0i64, 0i64, 0i64];
+    int64[4]:bits = [0i64, 0i64, 0i64, 0i64];
+    int64[4]:widths = [0i64, 0i64, 0i64, 0i64];
+    buffer:modes = buffer_new(0i64);            // what each transform needs
+    buffer:factors = buffer_new(0i64);
+    buffer:palette = buffer_new(1024i64);
+    int64:seen = 0i64;
+    int64:n = 0i64;
+    int64:xs = w;
+    while ((n < 4i64) && ((raw low_take(@r, src, 1i64)) == 1i64)) decreases (4i64 - n) {
+        int64:kind = raw low_take(@r, src, 2i64);
+        if (((seen >> kind) & 1i64) == 1i64) { pass (raw no_pixels(ImgStatus.ErrCorruptData)); }         // each may come once
+        seen = seen | (1i64 << kind);
+        kinds[n] = kind;
+        widths[n] = xs;
+        if (kind == PALETTE) {
+            int64:colors = 1i64 + (raw low_take(@r, src, 8i64));
+            Pixels:t = raw small_image(@r, src, colors, 1i64, b);
+            if (t.status != ImgStatus.Ok) { pass (raw no_pixels(t.status)); }
+            bits[n] = is (colors > 16i64) : 0i64 : (is (colors > 4i64) : 1i64 : (is (colors > 2i64) : 2i64 : 3i64));
+            // Each colour is the difference to the one before. An index beyond them is transparent.
+            uint32:c = 0u32;
+            int64:i = 0i64;
+            while (i < colors) decreases (colors - i) {
+                c = raw add(c, raw load_le32(t.px[0i64...(colors * 4i64)], i * 4i64));
+                drop store_le32(palette[0i64...1024i64], i * 4i64, c);
+                i = i + 1i64;
+            }
+            xs = raw tiles(xs, bits[n]);
+        } else if (kind != SUBTRACT_GREEN) {
+            bits[n] = 2i64 + (raw low_take(@r, src, 3i64));
+            Pixels:t = raw small_image(@r, src, raw tiles(xs, bits[n]), raw tiles(h, bits[n]), b);
+            if (t.status != ImgStatus.Ok) { pass (raw no_pixels(t.status)); }
+            if (kind == PREDICT) { modes = move(t.px); } else { factors = move(t.px); }
+        }
+        n = n + 1i64;
+    }
+    if (n == 4i64) { if ((raw low_take(@r, src, 1i64)) == 1i64) { pass (raw no_pixels(ImgStatus.ErrCorruptData)); } }
+
+    int64:cache_bits = raw read_cache_bits(@r, src);
+    if (cache_bits < 0i64) { pass (raw no_pixels(ImgStatus.ErrCorruptData)); }
+    Groups:groups = Groups{ bits: 0i64, w: 0i64 };
+    buffer:map = buffer_new(0i64);
+    int64:count = 1i64;
+    if ((raw low_take(@r, src, 1i64)) == 1i64) {
+        groups.bits = 2i64 + (raw low_take(@r, src, 3i64));
+        groups.w = raw tiles(xs, groups.bits);
+        int64:cells = groups.w * (raw tiles(h, groups.bits));
+        Pixels:m = raw small_image(@r, src, groups.w, raw tiles(h, groups.bits), b);
+        if (m.status != ImgStatus.Ok) { pass (raw no_pixels(m.status)); }
+        count = raw count_groups(m.px[0i64...(cells * 4i64)]);
+        map = move(m.px);
+    }
+    int64:room = count * (raw group_words(cache_bits)) * 4i64;
+    if (!(raw charge(b, room))) { pass (raw no_pixels(ImgStatus.ErrQuotaExceeded)); }
+    buffer:cells = buffer_new(room);
+    ImgStatus:s = raw read_groups(@r, src, count, cache_bits, cells[0i64...room]);
+    if (s != ImgStatus.Ok) { pass (raw no_pixels(s)); }
+    buffer:px = buffer_new(w * h * 4i64);
+    s = raw coded_pixels(@r, src, xs, h, cells[0i64...room], cache_bits, map[0i64...map.len], groups, px[0i64...(w * h * 4i64)]);
+    drop refund(b, room);
+    if (s != ImgStatus.Ok) { pass (raw no_pixels(s)); }
+    while (n > 0i64) decreases n {
+        n = n - 1i64;
+        int64:wide = widths[n];
+        if (kinds[n] == PREDICT)      { drop undo_predict(px[0i64...(w * h * 4i64)], wide, h, modes[0i64...modes.len], bits[n]); }
+        else if (kinds[n] == CROSS)   { drop undo_cross(px[0i64...(w * h * 4i64)], wide, h, factors[0i64...factors.len], bits[n]); }
+        else if (kinds[n] == PALETTE) { drop undo_palette(px[0i64...(w * h * 4i64)], wide, h, palette[0i64...1024i64], bits[n]); }
+        else                          { drop undo_subtract(px[0i64...(w * h * 4i64)], wide * h); }
+    }
+    pass Pixels{ status: ImgStatus.Ok, px: move(px) };
+};
+
+// --- The chunk -------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:Vp8lHead = { ImgStatus:status; int64:w; int64:h; bool:has_alpha; LowBits:from; };
+
+// The five bytes before the bits of the image
+pub func:vp8l_header = Vp8lHead(fixed uint8[]:data) never fails {
+    Vp8lHead:p = Vp8lHead{ status: ImgStatus.Ok, w: 0i64, h: 0i64, has_alpha: false, from: raw low_bits_from(1i64) };
+    if (data.len < 5i64) { p.status = ImgStatus.ErrTruncatedHeader; pass p; }
+    if (data[0i64] != 47u8) { p.status = ImgStatus.ErrInvalidHeader; pass p; }
+    p.w = 1i64 + (raw low_take(@p.from, data, 14i64));
+    p.h = 1i64 + (raw low_take(@p.from, data, 14i64));
+    p.has_alpha = (raw low_take(@p.from, data, 1i64)) == 1i64;
+    if ((raw low_take(@p.from, data, 3i64)) != 0i64) { p.status = ImgStatus.ErrInvalidHeader; }
+    pass p;
+};
