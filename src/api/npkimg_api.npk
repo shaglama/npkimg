@@ -21,6 +21,7 @@ use "../codecs/qoi.npk".*;
 use "../codecs/webp_vp8_riff.npk".*;
 use "../ops/resample.npk".*;
 pub use "../ops/transform_blit.npk".*;
+pub use "../ops/atlas_packer.npk".*;
 
 func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, int64:target, RowSink->:k, Budget->:b) never fails {
     pick (f) {

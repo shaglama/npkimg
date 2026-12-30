@@ -1,0 +1,321 @@
+mod:atlas_packer;
+
+// Places for many small images on a page. This is geometry only: whoever asks for a slot also draws into the page. The same calls give the
+// same slots on every machine.
+use "../contracts/pixel_types.npk".{MAX_SIDE};
+use "../session/anim_canvas.npk".{Area};
+
+#[derive(Copy)]
+pub enum:AtlasMode = {
+    Shelf;              // for glyphs, which come and go
+    Guillotine;         // for a sheet that is filled once
+};
+
+// `ok` is false when nothing was free. The rest names the pixels for the image itself; the border lies around them.
+#[derive(Copy)]
+pub struct:AtlasSlot = { bool:ok; int32:x; int32:y; int32:w; int32:h; int64:piece; int64:serial; };
+
+// A length of a line. The page is a line of shelves from top to bottom, and a shelf that is in use a line of cells from left to right.
+// Pieces that are free stay as they were cut until a request fits into none of them. Only then neighbours become one. So whatever is released
+// has room again for the same sizes, in any order.
+#[derive(Copy)]
+struct:Piece = {
+    int64:at; int64:size;
+    int64:next;             // the piece after it, or 0
+    int64:live;             // 0 when it is free. Of a shelf: the number of its cells that are taken
+    int64:other;            // of a shelf its first cell, of a cell its shelf
+    int64:room;             // of a shelf: no free cell in it is larger
+    int64:serial;           // of a taken cell: which slot it is
+};
+
+pub struct:AtlasPacker = {
+    sealed int64:w; sealed int64:h;         // of the page
+    sealed int64:border;
+    sealed AtlasMode:mode;
+    sealed int64:live;                      // slots that were given out and not released
+    int64:serial;                           // of the last one, ever
+    List<Piece>:pieces;                     // piece 0 is none, piece 1 the topmost shelf
+    int64:spare;                            // a piece that is no longer needed, which names the next one of these
+    List<Area>:rest;                        // of a sheet: what is still free
+};
+
+fixed AtlasSlot:NO_SLOT = AtlasSlot{ ok: false, x: 0i32, y: 0i32, w: 0i32, h: 0i32, piece: 0i64, serial: 0i64 };
+fixed Piece:NO_PIECE = Piece{ at: 0i64, size: 0i64, next: 0i64, live: 0i64, other: 0i64, room: 0i64, serial: 0i64 };
+fixed int64:TOP = 1i64;
+fixed int64:MAX_BORDER = 4096i64;
+
+// --- Pieces ----------------------------------------------------------------
+
+func:piece = Piece(AtlasPacker->:a, int64:i) never fails {
+    if ((i < 0i64) || (i >= a.pieces.count)) { pass NO_PIECE; }
+    pass a.pieces[i];
+};
+
+func:store = NIL(AtlasPacker->:a, int64:i, Piece:p) never fails {
+    if ((i > 0i64) && (i < a.pieces.count)) { a.pieces[i] = p; }
+    pass NIL;
+};
+
+func:make = int64(AtlasPacker->:a, Piece:p) never fails {
+    int64:i = a.spare;
+    if (i == 0i64) { drop list_push(@a.pieces, p); pass (a.pieces.count - 1i64); }
+    a.spare = (raw piece(a, i)).next;
+    drop store(a, i, p);
+    pass i;
+};
+
+func:forget = NIL(AtlasPacker->:a, int64:i) never fails {
+    Piece:p = NO_PIECE;
+    p.next = a.spare;
+    drop store(a, i, p);
+    a.spare = i;
+    pass NIL;
+};
+
+// Leaves `size` to a free piece, and makes the rest a piece of its own.
+func:cut = NIL(AtlasPacker->:a, int64:i, int64:size) never fails {
+    Piece:p = raw piece(a, i);
+    if (p.size <= size) { pass NIL; }
+    Piece:rest = p;
+    rest.at = p.at + size;
+    rest.size = p.size - size;
+    p.size = size;
+    p.next = raw make(a, rest);
+    drop store(a, i, p);
+    pass NIL;
+};
+
+// Makes one piece of free ones that touch, on the line that begins with piece i. Gives the size of the largest.
+func:join = int64(AtlasPacker->:a, int64:first) never fails {
+    int64:largest = 0i64;
+    int64:i = first;
+    int64:left = 2i64 * a.pieces.count;
+    while ((i != 0i64) && (left > 0i64)) decreases left {
+        Piece:p = raw piece(a, i);
+        Piece:q = raw piece(a, p.next);
+        if ((p.next != 0i64) && (p.live == 0i64) && (q.live == 0i64)) {
+            int64:gone = p.next;
+            p.size = p.size + q.size;
+            p.next = q.next;
+            drop store(a, i, p);
+            drop forget(a, gone);
+        } else {
+            if ((p.live == 0i64) && (p.size > largest)) { largest = p.size; }
+            i = p.next;
+        }
+        left = left - 1i64;
+    }
+    pass largest;
+};
+
+// The smallest free piece on a line with room for `size`, or 0; and the size of the largest that is free.
+#[derive(Copy)]
+struct:Found = { int64:i; int64:size; int64:largest; };
+
+func:find = Found(AtlasPacker->:a, int64:first, int64:size) never fails {
+    Found:f = Found{ i: 0i64, size: 0i64, largest: 0i64 };
+    int64:i = first;
+    int64:left = a.pieces.count;
+    while ((i != 0i64) && (left > 0i64)) decreases left {
+        Piece:p = raw piece(a, i);
+        if (p.live == 0i64) {
+            if (p.size > f.largest) { f.largest = p.size; }
+            if ((p.size >= size) && ((f.i == 0i64) || (p.size < f.size))) { f.i = i; f.size = p.size; }
+        }
+        i = p.next;
+        left = left - 1i64;
+    }
+    pass f;
+};
+
+// --- Shelves ---------------------------------------------------------------
+
+// Shelves have few heights, so that images of about the same height share one.
+func:shelf_height = int64(int64:h, int64:page) pure never fails {
+    int64:step = is (h <= 64i64) : 4i64 : 16i64;
+    int64:up = ((h + step - 1i64) / step) * step;
+    pass (is (up > page) : page : up);
+};
+
+// The best free cell on a shelf of height h, or 0. With `join_first` neighbours that are free become one before.
+func:find_cell = int64(AtlasPacker->:a, int64:w, int64:h, bool:join_first) never fails {
+    int64:best = 0i64;
+    int64:size = 0i64;
+    int64:i = TOP;
+    int64:left = a.pieces.count;
+    while ((i != 0i64) && (left > 0i64)) decreases left {
+        Piece:s = raw piece(a, i);
+        if ((s.live > 0i64) && (s.size == h) && (join_first || (s.room >= w))) {
+            if (join_first) { discard(raw join(a, s.other)); }
+            Found:f = raw find(a, s.other, w);
+            s.room = f.largest;
+            drop store(a, i, s);
+            if ((f.i != 0i64) && ((best == 0i64) || (f.size < size))) { best = f.i; size = f.size; }
+            if (size == w) { pass best; }
+        }
+        i = s.next;
+        left = left - 1i64;
+    }
+    pass best;
+};
+
+// A new shelf of height h where there is room for it, and its only cell, or 0.
+func:open_shelf = int64(AtlasPacker->:a, int64:h) never fails {
+    Found:f = raw find(a, TOP, h);
+    if (f.i == 0i64) {
+        discard(raw join(a, TOP));
+        f = raw find(a, TOP, h);
+        if (f.i == 0i64) { pass 0i64; }
+    }
+    drop cut(a, f.i, h);
+    Piece:cell = NO_PIECE;
+    cell.size = a.w;
+    cell.other = f.i;
+    int64:c = raw make(a, cell);
+    Piece:s = raw piece(a, f.i);
+    s.other = c;
+    s.room = a.w;
+    drop store(a, f.i, s);
+    pass c;
+};
+
+func:shelf_insert = AtlasSlot(AtlasPacker->:a, int64:w, int64:h) never fails {
+    int64:cell_w = w + 2i64 * a.border;
+    int64:cell_h = raw shelf_height(h + 2i64 * a.border, a.h);
+    int64:c = raw find_cell(a, cell_w, cell_h, false);
+    if (c == 0i64) { c = raw find_cell(a, cell_w, cell_h, true); }
+    if (c == 0i64) { c = raw open_shelf(a, cell_h); }
+    if (c == 0i64) { pass NO_SLOT; }
+    drop cut(a, c, cell_w);
+    a.serial = a.serial + 1i64;
+    a.live = a.live + 1i64;
+    Piece:p = raw piece(a, c);
+    p.live = 1i64;
+    p.serial = a.serial;
+    drop store(a, c, p);
+    Piece:s = raw piece(a, p.other);
+    s.live = s.live + 1i64;
+    drop store(a, p.other, s);
+    pass AtlasSlot{ ok: true, x: (p.at + a.border) =>! int32, y: (s.at + a.border) =>! int32, w: w =>! int32, h: h =>! int32, piece: c, serial: a.serial };
+};
+
+// Makes room for others where a slot was. An atlas in the mode Guillotine keeps it, and a slot that was released before, or that
+// is from before the last atlas_reset, is ignored.
+pub func:atlas_release = NIL(AtlasPacker->:a, AtlasSlot:slot) never fails {
+    Piece:p = raw piece(a, slot.piece);
+    if ((!slot.ok) || (p.live != 1i64) || (p.serial == 0i64) || (p.serial != slot.serial)) { pass NIL; }
+    p.live = 0i64;
+    p.serial = 0i64;
+    drop store(a, slot.piece, p);
+    a.live = a.live - 1i64;
+    Piece:s = raw piece(a, p.other);
+    s.live = s.live - 1i64;
+    if (p.size > s.room) { s.room = p.size; }
+    if (s.live == 0i64) {               // nothing is on this shelf: it may get another height
+        int64:c = s.other;
+        int64:left = a.pieces.count;
+        while ((c != 0i64) && (left > 0i64)) decreases left {
+            int64:after = (raw piece(a, c)).next;
+            drop forget(a, c);
+            c = after;
+            left = left - 1i64;
+        }
+        s.other = 0i64;
+        s.room = 0i64;
+    }
+    drop store(a, p.other, s);
+    pass NIL;
+};
+
+// --- Sheets ----------------------------------------------------------------
+
+// Adds a free area, and joins it with others as long as two of them make up a whole one.
+func:give_back = NIL(AtlasPacker->:a, Area:r) never fails {
+    if ((r.w <= 0i64) || (r.h <= 0i64)) { pass NIL; }
+    Area:big = r;
+    int64:i = 0i64;
+    int64:left = (a.rest.count + 1i64) * (a.rest.count + 1i64);
+    while ((i < a.rest.count) && (left > 0i64)) decreases left {
+        Area:o = a.rest[i];
+        bool:beside = (o.y == big.y) && (o.h == big.h) && ((o.x + o.w == big.x) || (big.x + big.w == o.x));
+        bool:below = (o.x == big.x) && (o.w == big.w) && ((o.y + o.h == big.y) || (big.y + big.h == o.y));
+        if (beside || below) {
+            if (beside) { big.x = is (o.x < big.x) : o.x : big.x; big.w = big.w + o.w; }
+            else { big.y = is (o.y < big.y) : o.y : big.y; big.h = big.h + o.h; }
+            int64:last = a.rest.count - 1i64;
+            a.rest[i] = a.rest[last];
+            drop list_truncate(@a.rest, last);
+            i = 0i64;
+        } else { i = i + 1i64; }
+        left = left - 1i64;
+    }
+    drop list_push(@a.rest, big);
+    pass NIL;
+};
+
+// Takes the smallest free area that is large enough, and cuts what is left over in two so that the shorter side stays short.
+func:sheet_insert = AtlasSlot(AtlasPacker->:a, int64:w, int64:h) never fails {
+    int64:cell_w = w + 2i64 * a.border;
+    int64:cell_h = h + 2i64 * a.border;
+    int64:best = -1i64;
+    Area:b = Area{ x: 0i64, y: 0i64, w: 0i64, h: 0i64 };
+    int64:i = 0i64;
+    while (i < a.rest.count) decreases (a.rest.count - i) {
+        Area:r = a.rest[i];
+        if ((r.w >= cell_w) && (r.h >= cell_h)) {
+            int64:more = r.w * r.h - b.w * b.h;
+            bool:first = (r.y < b.y) || ((r.y == b.y) && (r.x < b.x));
+            if ((best < 0i64) || (more < 0i64) || ((more == 0i64) && first)) { best = i; b = r; }
+        }
+        i = i + 1i64;
+    }
+    if ((best < 0i64) || (best >= a.rest.count)) { pass NO_SLOT; }
+    int64:last = a.rest.count - 1i64;
+    a.rest[best] = a.rest[last];
+    drop list_truncate(@a.rest, last);
+    int64:over_w = b.w - cell_w;
+    int64:over_h = b.h - cell_h;
+    bool:wide = over_w <= over_h;           // the area below gets the whole width
+    drop give_back(a, Area{ x: b.x + cell_w, y: b.y, w: over_w, h: (is (wide) : cell_h : b.h) });
+    drop give_back(a, Area{ x: b.x, y: b.y + cell_h, w: (is (wide) : b.w : cell_w), h: over_h });
+    a.serial = a.serial + 1i64;
+    a.live = a.live + 1i64;
+    pass AtlasSlot{ ok: true, x: (b.x + a.border) =>! int32, y: (b.y + a.border) =>! int32, w: w =>! int32, h: h =>! int32, piece: 0i64, serial: a.serial };
+};
+
+// --- Both ------------------------------------------------------------------
+
+// Frees the whole page.
+pub func:atlas_reset = NIL(AtlasPacker->:a) never fails {
+    drop list_truncate(@a.pieces, 0i64);
+    drop list_truncate(@a.rest, 0i64);
+    Piece:page = NO_PIECE;
+    drop list_push(@a.pieces, page);
+    page.size = a.h;
+    drop list_push(@a.pieces, page);
+    if ((a.w > 0i64) && (a.h > 0i64)) { drop list_push(@a.rest, Area{ x: 0i64, y: 0i64, w: a.w, h: a.h }); }
+    a.spare = 0i64;
+    a.live = 0i64;
+    pass NIL;
+};
+
+// `border` pixels stay free on each side of every slot. On a page without pixels, nothing has room.
+pub func:atlas_new = AtlasPacker(int32:page_w, int32:page_h, AtlasMode:mode, int32:border) never fails {
+    int64:w = page_w => int64;
+    int64:h = page_h => int64;
+    int64:b = border => int64;
+    if ((w < 1i64) || (h < 1i64) || (w > MAX_SIDE) || (h > MAX_SIDE) || (b < 0i64) || (b > MAX_BORDER)) { w = 0i64; h = 0i64; b = 0i64; }
+    AtlasPacker:a = AtlasPacker{ w: w, h: h, border: b, mode: mode, live: 0i64, serial: 0i64, pieces: raw list_init::<Piece>(16i64), spare: 0i64,
+                                 rest: raw list_init::<Area>(16i64) };
+    drop atlas_reset(@a);
+    pass a;
+};
+
+// A place for w x h pixels.
+pub func:atlas_insert = AtlasSlot(AtlasPacker->:a, int32:w, int32:h) never fails {
+    int64:need_w = (w => int64) + 2i64 * a.border;
+    int64:need_h = (h => int64) + 2i64 * a.border;
+    if ((w < 1i32) || (h < 1i32) || (need_w > a.w) || (need_h > a.h)) { pass NO_SLOT; }
+    if (a.mode == AtlasMode.Guillotine) { pass (raw sheet_insert(a, w => int64, h => int64)); }
+    pass (raw shelf_insert(a, w => int64, h => int64));
+};

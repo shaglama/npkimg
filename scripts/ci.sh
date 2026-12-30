@@ -68,6 +68,7 @@ step "WP-22 extended and animated WebP (AT-IMG-16)" python3 -B tests/wp22_webp_c
 step "row sink: orientation, reduction and formats" python3 -B tests/wp23_sink.py
 step "WP-23 images in other sizes (AT-IMG-17)" python3 -B tests/wp23_resample.py
 step "WP-24 parts, blends, borders, frames and turns (AT-IMG-18)" python3 -B tests/wp24_blit.py
+step "WP-25 atlas packer (AT-IMG-19)" python3 -B tests/wp25_atlas.py
 if (( has_nikos )); then
     step "proofs: every codec with a file of any bytes" python3 -B tests/proofs.py
 fi
