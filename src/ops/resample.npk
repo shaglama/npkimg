@@ -20,6 +20,7 @@ func:reach = int64(ResampleFilter:f) pure never fails {
 
 // The taps that are needed inside of the image and outside
 func:span = int64(Axis:a, ResampleFilter:f) never fails {
+    if (a.to < 1i64) { pass 1i64; }
     pass ((2i64 * (raw reach(f)) * (is (a.mid > a.to) : a.mid : a.to) + a.to - 1i64) / a.to);
 };
 
@@ -67,6 +68,7 @@ pub func:tap_table = NIL(int32[]:table, Axis:a, ResampleFilter:f) never fails {
     int64:wide = is (a.mid > a.to) : a.mid : a.to;
     int64:count = raw span(a, f);
     int64:cell = 2i64 * a.to;                                       // a sample of the source, in the units of the distances below
+    if ((cell < 1i64) || (wide < 1i64)) { pass NIL; }
     List<int64>:w = raw filled(a.taps, 0i64);
     int64:i = 0i64;
     while (i < a.to) decreases (a.to - i) {
@@ -116,6 +118,7 @@ pub func:tap_table = NIL(int32[]:table, Axis:a, ResampleFilter:f) never fails {
 
 // Averages of `from` pixels, each over from / to of them.
 pub func:mean_across = NIL(uint8[]:dst, fixed uint8[]:src, int64:from, int64:to) never fails {
+    if (from < 1i64) { pass NIL; }
     if (from == to) { drop copy_bytes(dst, 0i64, src, 0i64, to * 16i64); pass NIL; }
     int64:i = 0i64;
     int64:j = 0i64;
@@ -281,6 +284,8 @@ pub func:resample_rows = NIL(uint8[]:out, int64:stride, PixelFormat:format, fixe
         pass NIL;
     }
     int64:line = ax.to * 16i64;
+    int64:tall = ay.taps;
+    if (tall < 1i64) { pass NIL; }
     buffer:light = buffer_new(ax.from * 16i64);
     buffer:mean = buffer_new(ax.mid * 16i64);                       // a row of the source, across
     buffer:both = buffer_new(ax.mid * 16i64);                       // and with those below
@@ -315,7 +320,7 @@ pub func:resample_rows = NIL(uint8[]:out, int64:stride, PixelFormat:format, fixe
                 room = room - step;
                 left = left - step;
             }
-            int64:slot = (have % ay.taps) * line;
+            int64:slot = (have % tall) * line;
             if (whole) {
                 drop filter_across(rows[slot...(slot + line)], mean[0i64...(ax.mid * 16i64)], ax, across[0i64...(ax.to * (ax.taps + 1i64))]);
             } else {
@@ -327,7 +332,7 @@ pub func:resample_rows = NIL(uint8[]:out, int64:stride, PixelFormat:format, fixe
         drop fill_bytes(sum[0i64...line], 0u8);
         int64:k = 0i64;
         while (k < ay.taps) decreases (ay.taps - k) {
-            int64:slot = ((first + k) % ay.taps) * line;
+            int64:slot = ((first + k) % tall) * line;
             drop add_tap(sum[0i64...line], rows[slot...(slot + line)], down[at + 1i64 + k], ax.to);
             k = k + 1i64;
         }

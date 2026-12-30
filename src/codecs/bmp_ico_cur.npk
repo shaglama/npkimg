@@ -110,13 +110,14 @@ func:dib_parse = Dib(fixed uint8[]:src, int64:at, int64:data) never fails {
         int64:most = 1i64 << d.bits;
         if (colors == 0i64) { colors = most; }
     }
-    int64:room = (src.len - d.palette) / d.entry;
-    d.data = is (data >= 0i64) : data : (d.palette + colors * d.entry);
+    int64:entry = is (d.entry == 3i64) : 3i64 : 4i64;
+    int64:room = (src.len - d.palette) / entry;
+    d.data = is (data >= 0i64) : data : (d.palette + colors * entry);
     // Only as many as an index can name, and as there are before the pixels.
     d.colors = is (indexed) : colors : 0i64;
     if (d.colors > 256i64) { d.colors = 256i64; }
     if (d.colors > room) { d.colors = room; }
-    if (d.data > d.palette) { if (d.colors > (d.data - d.palette) / d.entry) { d.colors = (d.data - d.palette) / d.entry; } }
+    if (d.data > d.palette) { if (d.colors > (d.data - d.palette) / entry) { d.colors = (d.data - d.palette) / entry; } }
     d.stride = ((d.w * d.bits + 31i64) >> 5i64) << 2i64;
     if ((d.data < 0i64) || (d.data > src.len)) { pass (raw dib_error(ImgStatus.ErrTruncatedHeader)); }
     pass d;
@@ -306,11 +307,6 @@ func:icon_dib = Dib(fixed uint8[]:data, int64:listed_h) never fails {
     if (d.h != listed_h) { d.h = d.h >> 1i64; }
     if ((d.h == 0i64) || (d.packing == BI_RLE8) || (d.packing == BI_RLE4)) { pass (raw dib_error(ImgStatus.ErrInvalidHeader)); }
     pass d;
-};
-
-func:listed_height = int64(fixed uint8[]:src, int64:i) never fails {
-    int64:v = src[DIR_HEAD + i * DIR_ENTRY + 1i64] => int64;
-    pass (is (v == 0i64) : 256i64 : v);
 };
 
 // Entry i. Its own header knows its size better than the directory, which has only a byte for it. Where the file ends before

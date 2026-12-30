@@ -4,6 +4,7 @@ mod:images;
 //   decode FORMAT: out format, reduction, whether to turn it upright, the quota in bytes (0 = the default), the icon's size
 //   encode FORMAT: pixel format, width, height, an option of the encoder. The bytes are rows without gaps
 //   resample FILTER: pixel format, out format, width, height, new width, new height. With the filter "Mip" the new width is the level
+//   icc FORMAT: nothing. The answer has the profile of the image
 //   strike: kind, whether the limits are those of icons
 //   into FORMAT: out format, the length of the first file. The second is decoded into the image of the first, and the answer has its status
 //   import: pixel format, out format, width, height, gap between rows
@@ -84,6 +85,14 @@ func:encode = NIL(ImgSession->:s, ImgFormat:f, int64[6]:n, fixed uint8[]:src) ne
         }
     }
     drop answer(e.status =>! int64, most, 0i64, 0i64, out[0i64...e.bytes_written]);
+    drop image_release(s, r.image);
+    pass NIL;
+};
+
+func:profile = NIL(ImgSession->:s, ImgFormat:f, fixed uint8[]:src) never fails {
+    DecodeOptions:opt = DecodeOptions{ out_format: PixelFormat.Rgba8Srgb, apply_orientation: true, reduce_log2: 0i32, icon_target_px: 0i32 };
+    DecodeResult:r = raw decode_some(s, f, src, DEFAULT_GUI_IMAGE_LIMITS, opt);
+    drop answer(r.status =>! int64, (raw image_surface(s, r.image)).color_flags => int64, 0i64, r.warnings => int64, raw image_icc(s, r.image));
     drop image_release(s, r.image);
     pass NIL;
 };
@@ -196,6 +205,7 @@ func:main = int32(cstring[]:argv) {
         else if (string_equals(what, "encode")) { drop encode(@s, f, c.n, src); }
         else if (string_equals(what, "anim"))   { drop play(@s, c.n, src); }
         else if (string_equals(what, "probe"))  { drop probe(src); }
+        else if (string_equals(what, "icc"))    { drop profile(@s, f, src); }
         else if (string_equals(what, "strike")) { drop strike(@s, c.n, src); }
         else if (string_equals(what, "into"))   { drop into(@s, f, c.n, src); }
         else if (string_equals(what, "resample")) { drop scale(@s, raw arg(argv, 2i64), c.n, src); }

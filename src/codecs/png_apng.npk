@@ -263,10 +263,11 @@ pub func:png_icc = buffer(fixed uint8[]:src, Budget->:b) never fails {
     PngInfo:p = raw png_parse(src);
     int64:at = p.icc;
     int64:stop = p.icc + p.icc_len;
+    if ((p.status != ImgStatus.Ok) || (p.icc_len == 0i64) || (at < 0i64) || (stop > src.len)) { pass buffer_new(0i64); }
     int64:name = 0i64;
     while ((at < stop) && (name < 80i64)) decreases (80i64 - name) { if (src[at] == 0u8) { break; } at = at + 1i64; name = name + 1i64; }
     at = at + 2i64;
-    if ((p.icc_len == 0i64) || (name == 0i64) || (name > 79i64) || (at >= stop)) { pass buffer_new(0i64); }
+    if ((name == 0i64) || (name > 79i64) || (at >= stop)) { pass buffer_new(0i64); }
     if (src[at - 1i64] != 0u8) { pass buffer_new(0i64); }
     pass (raw inflate_profile(src[at...stop], b));
 };
@@ -365,7 +366,7 @@ func:inflate_ends = ImgStatus(Feed->:f, Inflater->:z, fixed uint8[]:src, uint32-
 // without a colour is opaque black.
 func:color_table = buffer(fixed uint8[]:src, PngInfo:p) never fails {
     buffer:t = buffer_new(1024i64);
-    int64:top = is (p.depth < 8i64) : ((1i64 << p.depth) - 1i64) : 255i64;
+    int64:top = is (p.depth == 1i64) : 1i64 : (is (p.depth == 2i64) : 3i64 : (is (p.depth == 4i64) : 15i64 : 255i64));
     int64:clear = -1i64;
     if ((p.kind == GREY) && (p.trns_len == 2i64)) { clear = (src[p.trns] => int64) * 256i64 + (src[p.trns + 1i64] => int64); }
     int64:i = 0i64;
@@ -781,9 +782,9 @@ pub func:png_encode = EncodeResult(ImageSurface:info, fixed uint8[]:px, int32:le
     int64:used = w * cell;
     int64:n = w * step;
     buffer:rgba = buffer_new(w * 8i64);
-    buffer:rows = buffer_new(2i64 * n);                         // the row above and this one, in turn
-    buffer:one = buffer_new(n + 1i64);
-    buffer:two = buffer_new(n + 1i64);
+    buffer:rows = buffer_new(w * 16i64);                        // the row above and this one, in turn, with n bytes each: at most w * 8
+    buffer:one = buffer_new(w * 8i64 + 1i64);
+    buffer:two = buffer_new(w * 8i64 + 1i64);
     Deflater:z = raw deflate_open(level);
     int64:held = 0i64;                                          // bytes in the IDAT chunk that begins at `at`
     int64:y = 0i64;

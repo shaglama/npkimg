@@ -135,7 +135,9 @@ pub func:netpbm_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) n
     PnmHead:p = raw pnm_head(src);
     if (p.status != ImgStatus.Ok) { pass p.status; }
     bool:plain = (p.kind <= 3i64);                      // numbers in ASCII
-    bool:wide = (p.maxval > 255i64);                    // two bytes a sample, and never put into one: CVE-2021-42716
+    int64:most = p.maxval;
+    if (most < 1i64) { pass ImgStatus.ErrInvalidHeader; }
+    bool:wide = (most > 255i64);                        // two bytes a sample, and never put into one: CVE-2021-42716
     int64:samples = k.w * p.depth;
     int64:stored = is (p.kind == 4i64) : ((k.w + 7i64) >> 3i64) : (samples * (is (wide) : 2i64 : 1i64));
     int64:row_bytes = k.w * (is (wide) : 8i64 : 4i64);
@@ -167,7 +169,7 @@ pub func:netpbm_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) n
                 if (s < 0i64) { status = is (c.short) : ImgStatus.ErrTruncatedData : ImgStatus.ErrCorruptData; break; }
                 if (s > p.maxval) { status = ImgStatus.ErrCorruptData; break; }
                 if ((p.kind == 1i64) || (p.kind == 4i64)) { s = 1i64 - s; }         // a set bit is black
-                v[i] = (s * top + (p.maxval >> 1i64)) / p.maxval;
+                v[i] = (s * top + (most >> 1i64)) / most;
                 i = i + 1i64;
             }
             drop spread(row[0i64...row_bytes], x, v, p.depth, wide);
@@ -193,13 +195,15 @@ func:put_text = int64(uint8[]:dst, int64:at, string:text) never fails {
 };
 
 func:put_number = int64(uint8[]:dst, int64:at, int64:v) never fails {
-    int64:place = 1i64;
-    while (v / place >= 10i64) decreases (v / place) { place = place * 10i64; }
-    int64:to = at;
-    while (place > 0i64) decreases place {
-        dst[to] = (48i64 + (v / place) % 10i64) =>! uint8;
-        to = to + 1i64;
-        place = place / 10i64;
+    int64:to = at + 1i64;
+    int64:left = v;
+    while (left >= 10i64) decreases left { left = left / 10i64; to = to + 1i64; }
+    int64:i = to;
+    left = v;
+    while (i > at) decreases (i - at) {
+        i = i - 1i64;
+        dst[i] = (48i64 + left % 10i64) =>! uint8;
+        left = left / 10i64;
     }
     pass to;
 };
@@ -341,7 +345,9 @@ func:tga_color = uint32(fixed uint8[]:src, int64:at, int64:bits, bool:grey, bool
 pub func:tga_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
     TgaHead:t = raw tga_parse(src);
     if (t.status != ImgStatus.Ok) { pass t.status; }
-    int64:row_bytes = k.w * 4i64;
+    int64:w = k.w;
+    if (w < 1i64) { pass ImgStatus.ErrInvalidArgument; }
+    int64:row_bytes = w * 4i64;
     if (!(raw charge(b, row_bytes))) { pass ImgStatus.ErrQuotaExceeded; }
     buffer:row = buffer_new(row_bytes);
     int64:size = (t.bits + 7i64) >> 3i64;
@@ -354,7 +360,7 @@ pub func:tga_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) neve
     int64:total = k.w * k.h;
     int64:n = 0i64;
     while (n < total) decreases (total - n) {
-        int64:x = n % k.w;
+        int64:x = n % w;
         if (x == 0i64) { if (!(raw spend(b, k.w))) { status = ImgStatus.ErrTickBudgetExceeded; break; } }
         bool:fresh = true;
         if (t.rle) {
@@ -381,7 +387,7 @@ pub func:tga_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) neve
         drop store_le32(row[0i64...row_bytes], (is (t.from_right) : (k.w - 1i64 - x) : x) * 4i64, p);
         n = n + 1i64;
         if (x == k.w - 1i64) {
-            int64:y = n / k.w - 1i64;
+            int64:y = n / w - 1i64;
             drop sink_row8(k, is (t.from_top) : y : (k.h - 1i64 - y), row[0i64...row_bytes]);
         }
     }

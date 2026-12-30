@@ -108,7 +108,19 @@ if [[ ! -x "$T/venv/bin/python" || ! -f "$T/venv/.req-sha" || "$(cat "$T/venv/.r
 fi
 say "$("$T/venv/bin/python" -I -c 'import PIL, sys; print("Python", sys.version.split()[0], "with Pillow", PIL.__version__)')"
 
-# 4. The images from elsewhere (checked against tests/corpora.lock)
+# 4. Z3
+Z3_ZIP="$T/z3-4.16.0.zip"
+Z3_BIN="$T/z3/z3-4.16.0-x64-glibc-2.39/bin/z3"
+fetch "$Z3_URL" "$Z3_ZIP" "$Z3_SHA256"
+if [[ ! -x "$Z3_BIN" ]]; then
+    rm -rf "$T/z3"
+    mkdir -p "$T/z3"
+    "$T/venv/bin/python" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$Z3_ZIP" "$T/z3"
+    chmod +x "$Z3_BIN"
+fi
+say "$("$Z3_BIN" --version)"
+
+# 5. The images from elsewhere (checked against tests/corpora.lock)
 "$T/venv/bin/python" -B "$HERE/../../tests/corpora.py"
 
 cat > "$T/env.sh" <<EOF
@@ -116,6 +128,7 @@ export PATH="$T/venv/bin:$B:$LLVM_BIN:\$PATH"
 export LLVM_BIN="$LLVM_BIN"
 export NPKC="$B/npkc"
 export NPKRT="$B/npkrt.o"
+export Z3="$Z3_BIN"
 export NPKIMG_ALLOW_NO_NIKOS=1
 EOF
 say "tools ready; source $T/env.sh"

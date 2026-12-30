@@ -267,28 +267,38 @@ pub func:anim_next_frame = AnimFrame(ImgSession->:s, AnimId:id, fixed uint8[]:by
     ImgStatus:st = raw codec_frame_decode(a, bytes, f, @k, @b);
     if (st != ImgStatus.Ok) { pass (raw no_step(st)); }
 
-    int64:n = s.canvas[i].len;
-    int64:m = s.saved[i].len;
-    Area:past = Area{ x: a.old_x, y: a.old_y, w: a.old_w, h: a.old_h };
-    if (a.old_fate == 1i64) { drop clear_area(s.canvas[i][0i64...n], a.w, a.cell, past); }
-    if ((a.old_fate == 2i64) && (m == n)) { drop copy_area(s.canvas[i][0i64...n], s.saved[i][0i64...m], a.w, a.cell, past); }
-    a.old_fate = 0i64;
-    if (f.disposal == Disposal.Clear) { a.old_fate = 1i64; }
-    if (f.disposal == Disposal.Restore) {
+    // What changes now is out of the session until it is done.
+    buffer:canvas = raw list_lend(@s.canvas, i);
+    buffer:saved = raw list_lend(@s.saved, i);
+    buffer:shown = raw session_take(s, slot);
+    int64:n = a.w * a.h * a.cell;
+    int64:stride = raw stride_of(a.w, a.out_format);
+    int64:m = stride * a.h;
+    if ((n > 0i64) && (canvas.len >= n)) {
+        uint8[]:over = canvas[0i64...n];
+        Area:past = Area{ x: a.old_x, y: a.old_y, w: a.old_w, h: a.old_h };
+        if (a.old_fate == 1i64) { drop clear_area(over, a.w, a.cell, past); }
+        if ((a.old_fate == 2i64) && (saved.len >= n)) { drop copy_area(over, saved[0i64...n], a.w, a.cell, past); }
+        a.old_fate = is (f.disposal == Disposal.Keep) : 0i64 : 1i64;
         // Before the first frame there is nothing to go back to but an empty canvas.
-        a.old_fate = is ((a.index > 0i64) && (m == n)) : 2i64 : 1i64;
-        if (a.old_fate == 2i64) { drop copy_area(s.saved[i][0i64...m], s.canvas[i][0i64...n], a.w, a.cell, f.area); }
-    }
-    drop draw_area(s.canvas[i][0i64...n], a.w, a.cell, f.area, k.out[0i64...k.out.len], k.stride, f.blend);
+        if ((f.disposal == Disposal.Restore) && (a.index > 0i64) && (saved.len >= n)) {
+            drop copy_area(saved[0i64...n], over, a.w, a.cell, f.area);
+            a.old_fate = 2i64;
+        }
+        drop draw_area(over, a.w, a.cell, f.area, k.out[0i64...k.out.len], k.stride, f.blend);
 
-    Area:changed = is (a.index == 0i64) : Area{ x: 0i64, y: 0i64, w: a.w, h: a.h } : (raw union_of(past, f.area));
-    ColorMove:color = keep;
-    if (a.format == ImgFormat.Png) { color = raw color_move((raw codec_head(a.format, bytes[0i64...a.head], 0i64)).cicp); }
-    buffer:row = buffer_new(a.w * 8i64);
-    buffer:narrow = buffer_new(a.w * 4i64);
-    int64:o = s.pixels[slot].len;
-    drop publish_area(s.pixels[slot][0i64...o], raw stride_of(a.w, a.out_format), a.out_format, s.canvas[i][0i64...n], a.w, a.cell, changed, color,
-                      row[0i64...(a.w * 8i64)], narrow[0i64...(a.w * 4i64)]);
+        Area:changed = is (a.index == 0i64) : Area{ x: 0i64, y: 0i64, w: a.w, h: a.h } : (raw union_of(past, f.area));
+        ColorMove:color = keep;
+        if (a.format == ImgFormat.Png) { color = raw color_move((raw codec_head(a.format, bytes[0i64...a.head], 0i64)).cicp); }
+        buffer:row = buffer_new(a.w * 8i64);
+        buffer:narrow = buffer_new(a.w * 4i64);
+        if ((m > 0i64) && (shown.len >= m)) {
+            drop publish_area(shown[0i64...m], stride, a.out_format, over, a.w, a.cell, changed, color, row[0i64...(a.w * 8i64)], narrow[0i64...(a.w * 4i64)]);
+        }
+    }
+    s.canvas[i] = move(canvas);
+    s.saved[i] = move(saved);
+    s.pixels[slot] = move(shown);
     a.old_x = f.area.x;
     a.old_y = f.area.y;
     a.old_w = f.area.w;
@@ -311,8 +321,10 @@ pub func:anim_rewind = NIL(ImgSession->:s, AnimId:id) never fails {
     a.old_fate = 0i64;
     a.old_w = 0i64;
     a.old_h = 0i64;
-    int64:n = s.canvas[i].len;
-    drop fill_bytes(s.canvas[i][0i64...n], 0u8);
+    buffer:canvas = raw list_lend(@s.canvas, i);
+    int64:n = a.w * a.h * a.cell;
+    if ((n > 0i64) && (canvas.len >= n)) { drop fill_bytes(canvas[0i64...n], 0u8); }
+    s.canvas[i] = move(canvas);
     drop anim_store(s, i, a);
     pass NIL;
 };
@@ -352,11 +364,13 @@ pub func:import_raw = DecodeResult(ImgSession->:s, PixelFormat:from, int32:w, in
 // as the source has its pixels unchanged.
 pub func:resample = DecodeResult(ImgSession->:s, ImageId:src, int32:w, int32:h, ResampleFilter:f, ImageLimits:lim, PixelFormat:out_format) never fails {
     ImageSurface:info = raw image_surface(s, src);
-    if (info.id.i == NO_IMAGE.i) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
+    int64:from_w = info.width => int64;
+    int64:from_h = info.height => int64;
+    if ((from_w < 1i64) || (from_h < 1i64)) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
     ImgStatus:fits = raw check_dims(w => int64, h => int64, lim);
     if (fits != ImgStatus.Ok) { pass (raw refused(fits)); }
-    Axis:x = raw axis_of(info.width => int64, w => int64, f);
-    Axis:y = raw axis_of(info.height => int64, h => int64, f);
+    Axis:x = raw axis_of(from_w, w => int64, f);
+    Axis:y = raw axis_of(from_h, h => int64, f);
     int64:stride = raw stride_of(x.to, out_format);
     Budget:b = raw session_budget(s, lim);
     if (!((raw charge(@b, stride * y.to)) && (raw charge(@b, raw resample_cost(x, y))))) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
@@ -364,8 +378,8 @@ pub func:resample = DecodeResult(ImgSession->:s, ImageId:src, int32:w, int32:h, 
     buffer:out = buffer_new(stride * y.to);
     drop resample_rows(out[0i64...(stride * y.to)], stride, out_format, raw image_pixels(s, src), info, x, y, f);
     // The hot spot of a cursor stays on the same place of the picture.
-    int64:hot_x = ((2i64 * (info.hotspot_x => int64) + 1i64) * x.to) / (2i64 * x.from);
-    int64:hot_y = ((2i64 * (info.hotspot_y => int64) + 1i64) * y.to) / (2i64 * y.from);
+    int64:hot_x = ((2i64 * (info.hotspot_x => int64) + 1i64) * x.to) / (2i64 * from_w);
+    int64:hot_y = ((2i64 * (info.hotspot_y => int64) + 1i64) * y.to) / (2i64 * from_h);
     bool:cursor = (info.hotspot_x > 0i16) || (info.hotspot_y > 0i16);
     ImageSurface:made = ImageSurface{ id: NO_IMAGE, width: w, height: h, stride_bytes: stride =>! int32, format: out_format, cicp: info.cicp,
                                       exif_orientation: info.exif_orientation, color_flags: info.color_flags & COLOR_NOT_CONVERTED,
@@ -419,7 +433,7 @@ pub func:image_crop = DecodeResult(ImgSession->:s, ImageId:src, Area:a, ImageLim
 // The image with an Exif orientation from 1 to 8 undone, which needn't be its own. The result counts as upright.
 pub func:image_turn = DecodeResult(ImgSession->:s, ImageId:src, int64:turn, ImageLimits:lim) never fails {
     ImageSurface:info = raw image_surface(s, src);
-    if ((info.id.i == NO_IMAGE.i) || (turn < 1i64) || (turn > 8i64)) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
+    if ((info.width < 1i32) || (info.height < 1i32) || (turn < 1i64) || (turn > 8i64)) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
     Raster:from = raw raster_of(info);
     Raster:to = from;
     if (turn >= 5i64) { to.w = from.h; to.h = from.w; }
@@ -431,11 +445,12 @@ pub func:image_turn = DecodeResult(ImgSession->:s, ImageId:src, int64:turn, Imag
     if (!(raw spend(@b, to.w * to.h))) { pass (raw refused(ImgStatus.ErrTickBudgetExceeded)); }
     buffer:out = buffer_new(to.stride * to.h);
     discard(raw blit_turned(out[0i64...(to.stride * to.h)], to, raw image_pixels(s, src), from, turn));
-    if ((info.hotspot_x > 0i16) || (info.hotspot_y > 0i16)) {
-        Route:p = raw route_of(turn, from.w, from.h, 1i64, to.w, info.hotspot_y => int64);
+    int64:line = to.w;
+    if ((line > 0i64) && ((info.hotspot_x > 0i16) || (info.hotspot_y > 0i16))) {
+        Route:p = raw route_of(turn, from.w, from.h, 1i64, line, info.hotspot_y => int64);
         int64:place = p.at + (info.hotspot_x => int64) * p.step;
-        info.hotspot_x = raw hot(place % to.w);
-        info.hotspot_y = raw hot(place / to.w);
+        info.hotspot_x = raw hot(place % line);
+        info.hotspot_y = raw hot(place / line);
     }
     info.width = to.w =>! int32;
     info.height = to.h =>! int32;

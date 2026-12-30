@@ -94,6 +94,26 @@ npkimg bench RUNS FILE...
 `--level 0` to `9` for PNG. `frames` writes every frame of an animation as a PNG file. `hash` prints a checksum of the
 pixels, and `bench` the shortest time of several runs.
 
+## Speed
+
+Megapixels per second in one thread, decoded from memory to 8-bit RGBA, on one machine. The references are Pillow 13
+(zlib 1.3.1, libjpeg-turbo 3.2.0, libwebp 1.6.0) and `qoi` 0.8, in the same run. They are C with hand-written vector code.
+`tests/bench_decode.py` measures this anew and fails when a row falls below half of its ratio.
+
+| | kodim23, 768 x 512 | reference | | wikipedia_008, 1152 x 858 | reference | |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PNG | 25.5 | 51.4 | 0.50x | 33.2 | 53.8 | 0.62x |
+| JPEG, baseline | 42.5 | 191.8 | 0.22x | 47.0 | 185.4 | 0.25x |
+| JPEG, progressive | 20.9 | 90.2 | 0.23x | 22.2 | 93.5 | 0.24x |
+| WebP, lossless | 11.9 | 37.7 | 0.32x | 15.9 | 33.3 | 0.48x |
+| WebP, lossy | 20.4 | 81.8 | 0.25x | 23.2 | 55.5 | 0.42x |
+| GIF | 27.9 | 105.2 | 0.27x | 29.4 | 115.6 | 0.25x |
+| QOI | 64.2 | 161.0 | 0.40x | 63.7 | 150.2 | 0.42x |
+| PNG encode, level 1 | 6.2 | 10.8 | 0.57x | 7.3 | 11.0 | 0.66x |
+| QOI encode | 58.5 | 115.4 | 0.51x | 69.9 | 110.3 | 0.63x |
+
+The 30 basic PNG files of PngSuite, 32 x 32 pixels each, take 0.14 ms each, 0.49x the speed of Pillow.
+
 ## Tests
 
 ```sh
@@ -102,9 +122,16 @@ python3 tests/suite.py --references     # and the reference decoders
 scripts/ci.sh                           # every gate
 ```
 
-Each work package has its driver `tests/wpNN_*.py`. All run at `-O0` and `-O2`, which have to answer the same.
-[NIKOS](https://github.com/alternative-intelligence-cp/nikos) proves that no codec reads or writes outside of a buffer for a
-file of any bytes (`tests/proofs.py`); `NPKIMG_ALLOW_NO_NIKOS=1` leaves that out where it isn't installed, and says so.
+Each work package has its driver `tests/wpNN_*.py`. All run at `-O0` and `-O2`, which have to answer the same. Besides:
+
+- `tests/differential_oracle.py` writes thousands of files with random pictures and settings and compares every sample with
+  Pillow's.
+- `tests/cve_bomb_regression.py` has the files that broke other decoders, decompression bombs, and a million damaged files.
+- `tests/wp27_proofs.py` proves without running anything:
+  [NIKOS](https://github.com/alternative-intelligence-cp/nikos) finds no access outside of a buffer, no null pointer and no division
+  by zero behind some 70 harnesses that between them call every function, for files of any bytes, and Z3 decides the obligations that the
+  compiler states. What either leaves open is checked at run time and is counted in `tests/open_obligations.json` and
+  `tests/nikos_unreached.json`. `NPKIMG_ALLOW_NO_NIKOS=1` leaves NIKOS out where it isn't installed, and says so.
 
 The [blueprint](research/NPKIMG-MASTER-BLUEPRINT.md) has the design, the rules that every codec keeps and the frozen
 signatures. Apache-2.0, see [LICENSE](LICENSE).

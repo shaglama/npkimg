@@ -4,6 +4,7 @@ other in the same memory, and npkimg's commands on files of every kind."""
 
 import io
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import zlib
@@ -57,6 +58,23 @@ assert strikes(2, [b"II*\0"])[0].status == "ErrUnsupportedFormat"
 assert strikes(0, [photo])[0].status == strikes(1, [saved(px, "PNG")])[0].status == "ErrUnknownFormat"
 large = saved(np.zeros((2048, 2048), np.uint8), "PNG")
 assert strikes(0, [large], icon=True)[0].status == "ErrInvalidDimensions" and strikes(0, [large])[0].status == "Ok"
+
+# --- The profile that a file has, byte for byte. That of a JPEG file is in three pieces
+profile = struct.pack(">I", 150_000) + rng.bytes(149_996)
+bearing = {"Png": saved(px, "PNG", icc_profile=profile), "Jpeg": saved(px[..., :3], "JPEG", icc_profile=profile), "Webp": saved(px, "WEBP", icc_profile=profile)}
+bearing["Ico"] = struct.pack("<HHHBBBBHHII", 0, 1, 1, 48, 40, 0, 0, 1, 32, len(bearing["Png"]), 22) + bearing["Png"]
+assert bearing["Jpeg"].count(b"ICC_PROFILE") == 3
+for name, file in bearing.items():
+    [(status, flags, _, warnings, found)] = run(["icc", name], [(file,)], True)
+    assert STATUS[status] == "Ok" and flags == 3 and warnings == images.WARN["color"] and found == profile, (name, flags, warnings, len(found))
+second = bearing["Jpeg"].index(b"ICC_PROFILE", bearing["Jpeg"].index(b"ICC_PROFILE") + 1)
+for at, value in (second + 12, 3), (second + 13, 9), (second, 0):          # a piece out of order, one that is missing, and one that isn't there
+    file = bytearray(bearing["Jpeg"])
+    file[at] = value
+    [(status, flags, _, warnings, found)] = run(["icc", "Jpeg"], [(bytes(file),)], True)
+    assert STATUS[status] == "Ok" and not found and warnings & images.WARN["chunk"], (at, warnings)
+[(status, *_, found)] = run(["icc", "Unknown"], [(saved(px, "PNG"),)], True)
+assert STATUS[status] == "Ok" and not found
 
 # --- One file of every format, with and without its name
 shown = {"Png": saved(px, "PNG"), "Gif": saved(px[..., :3], "GIF"), "Jpeg": photo, "Webp": saved(px, "WEBP"), "Bmp": saved(px[..., :3], "BMP"),

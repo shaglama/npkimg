@@ -98,6 +98,28 @@ pub func:nikos_proof_harness = int32() never fails {
     if ((raw image_pixels(@s, a)).len != 0i64) { pass 43i32; }
     ImageId:c = raw put(@s, 60i64, 0i64, 12u8);
     if (((raw image_pixels(@s, c)).len != 60i64) || (s.held != 60i64)) { pass 44i32; }
+
+    // Pixels that are lent out and come back, and an animation with this image
+    int64:i = raw image_slot(@s, c);
+    buffer:lent = raw session_take(@s, i);
+    if ((lent.len != 60i64) || ((raw image_pixels(@s, c)).len != 0i64)) { pass 45i32; }
+    drop session_put(@s, i, raw surface(3i32, 5i32, 60i64), move(lent));
+    if (((raw image_pixels(@s, c)).len != 60i64) || ((raw image_surface(@s, c)).width != 3i32) || (s.held != 60i64)) { pass 46i32; }
+    AnimState:state = AnimState{ format: ImgFormat.Gif, lim: DEFAULT_GUI_IMAGE_LIMITS, out_format: PixelFormat.Bgra8Premul, image: c, w: 3i64, h: 5i64, cell: 4i64,
+                                 frames: 2i64, head: 0i64, start: 0i64, next: 0i64, index: 0i64, over: false, old_x: 0i64, old_y: 0i64, old_w: 0i64, old_h: 0i64,
+                                 old_fate: 0i64 };
+    AnimId:film = raw session_add_anim(@s, state, buffer_new(60i64), buffer_new(60i64));
+    int64:k = raw anim_slot(@s, film);
+    if ((k != 0i64) || (s.held != 180i64) || ((raw anim_slot(@s, AnimId{ i: raw veil_int(2i64, -9i64, 99i64) })) > 0i64)) { pass 47i32; }
+    state = raw anim_state(@s, k);
+    state.index = 1i64;
+    drop anim_store(@s, k, state);
+    if ((raw anim_state(@s, k)).index != 1i64) { pass 48i32; }
+    drop anim_close(@s, film);
+    drop anim_close(@s, film);
+    if ((s.held != 0i64) || ((raw image_slot(@s, c)) != 0i64)) { pass 49i32; }
+    AnimId:next = raw session_add_anim(@s, state, buffer_new(30i64), buffer_new(0i64));       // in the place of the first one
+    if (((raw anim_slot(@s, next)) != 0i64) || (next.i == film.i) || (s.held != 30i64)) { pass 50i32; }
     pass 0i32;
 };
 

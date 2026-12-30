@@ -278,6 +278,7 @@ func:group_at = int64(fixed uint8[]:map, Groups:g, int64:x, int64:y) never fails
 // w x h pixels of literals, copies and colours from the cache. `cells` has the tables of all groups.
 pub func:coded_pixels = ImgStatus(LowBits->:r, fixed uint8[]:src, int64:w, int64:h, fixed uint8[]:cells, int64:cache_bits,
                               fixed uint8[]:map, Groups:groups, uint8[]:px) never fails {
+    if ((w < 1i64) || (h < 1i64)) { pass ImgStatus.ErrInvalidDimensions; }
     int64:total = w * h;
     int64:cache_size = is (cache_bits > 0i64) : (1i64 << cache_bits) : 0i64;
     buffer:cache = buffer_new(8192i64);

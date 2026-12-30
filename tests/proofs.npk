@@ -3,7 +3,7 @@ mod:proofs;
 // What NIKOS proves of the codecs: no access outside of a buffer, no null pointer and no division by zero, for a file of
 // any bytes and any length up to ROOM. tests/proofs.py runs it on every function here whose name ends in _harness.
 use "../src/session/row_sink.npk".*;
-use "../src/session/anim_canvas.npk".{Area, Blend, FrameHead, clear_area, copy_area, draw_area, inside, publish_area, union_of};
+use "../src/session/anim_canvas.npk".{Area, Blend, Disposal, FrameHead, clear_area, copy_area, draw_area, inside, no_frame, publish_area, union_of};
 use "../src/session/byte_cursor.npk".*;
 use "../src/codecs/bmp_ico_cur.npk".*;
 use "../src/codecs/gif.npk".*;
@@ -12,13 +12,15 @@ use "../src/codecs/jpeg_huff_idct.npk".*;
 use "../src/codecs/netpbm_tga.npk".*;
 use "../src/codecs/png_apng.npk".*;
 use "../src/codecs/png_filters.npk".{unfilter_row};
+use "../src/codecs/probe.npk".*;
 use "../src/codecs/qoi.npk".*;
 use "../src/codecs/webp_vp8l.npk".*;
 use "../src/codecs/webp_vp8.npk".*;
 use "../src/codecs/webp_vp8_riff.npk".*;
 use "../src/ops/resample.npk".*;
 use "../src/ops/transform_blit.npk".*;
-use "../src/contracts/compress_port.npk".{Inflater, ZStep};
+use "../src/api/npkimg_api.npk".*;
+use "../src/contracts/compress_port.npk".{Deflater, Inflater, ZStep};
 use "./veil.npk".*;
 
 fixed int64:ROOM = 96i64;
@@ -167,7 +169,7 @@ pub func:png_icc_harness = int32() never fails {
 };
 
 // The pixels of one kind of image. What the chunks say of colours is any, and so are their places.
-func:png_pixels = NIL(int64:kind, int64:depth, int64:bits, bool:laced) never fails {
+func:png_pixels = NIL(int64:kind, int64:depth, int64:bits, bool:laced, int64:chunks) never fails {
     buffer:src = raw any_file();
     int64:n = raw veil_int(ROOM, 0i64, ROOM);
     PngInfo:p = raw png_error(ImgStatus.Ok);
@@ -183,17 +185,20 @@ func:png_pixels = NIL(int64:kind, int64:depth, int64:bits, bool:laced) never fai
     p.trns_len = raw veil_int(2i64, 0i64, 256i64);
     Budget:b = raw budget();
     RowSink:k = raw plain_sink(5i64, 3i64);
-    Feed:f = raw feed_from(1229209940i64, raw veil_int(33i64, 0i64, ROOM), 0i64);
+    Feed:f = raw feed_from(chunks, raw veil_int(33i64, 0i64, ROOM), 0i64);
     discard(raw decode_image(src[0i64...n], p, @f, @k, @b));
     pass NIL;
 };
 
-pub func:png_palette_harness = int32() never fails { drop png_pixels(3i64, 2i64, 2i64, true);   pass 0i32; };
-pub func:png_grey_harness    = int32() never fails { drop png_pixels(0i64, 8i64, 8i64, false);  pass 0i32; };
-pub func:png_rgb_harness     = int32() never fails { drop png_pixels(2i64, 8i64, 24i64, false); pass 0i32; };
-pub func:png_rgba_harness    = int32() never fails { drop png_pixels(6i64, 8i64, 32i64, true);  pass 0i32; };
-pub func:png_wide_harness    = int32() never fails { drop png_pixels(2i64, 16i64, 48i64, true); pass 0i32; };
-pub func:png_grey_alpha_harness = int32() never fails { drop png_pixels(4i64, 16i64, 32i64, false); pass 0i32; };
+fixed int64:IN_IDAT = 1229209940i64;
+fixed int64:IN_FDAT = 1717846356i64;        // a frame of an animation
+pub func:png_palette_harness = int32() never fails { drop png_pixels(3i64, 2i64, 2i64, true, IN_IDAT);   pass 0i32; };
+pub func:png_indexed_harness = int32() never fails { drop png_pixels(3i64, 8i64, 8i64, false, IN_FDAT);  pass 0i32; };
+pub func:png_grey_harness    = int32() never fails { drop png_pixels(0i64, 8i64, 8i64, false, IN_IDAT);  pass 0i32; };
+pub func:png_rgb_harness     = int32() never fails { drop png_pixels(2i64, 8i64, 24i64, false, IN_IDAT); pass 0i32; };
+pub func:png_rgba_harness    = int32() never fails { drop png_pixels(6i64, 8i64, 32i64, true, IN_FDAT);  pass 0i32; };
+pub func:png_wide_harness    = int32() never fails { drop png_pixels(2i64, 16i64, 48i64, true, IN_IDAT); pass 0i32; };
+pub func:png_grey_alpha_harness = int32() never fails { drop png_pixels(4i64, 16i64, 32i64, false, IN_IDAT); pass 0i32; };
 
 // The chunks of an animation, whatever they are.
 pub func:apng_harness = int32() never fails {
@@ -547,7 +552,7 @@ pub func:vp8_block_harness = int32() never fails {
 
 func:any_block = Block() never fails {
     int64:a = raw veil_int(4i64, 0i64, 9i64);
-    pass Block{ segment: raw veil_int(1i64, 0i64, 3i64), skip: false, split: (raw veil_int(1i64, 0i64, 1i64)) == 1i64, y_mode: raw veil_int(1i64, 0i64, 3i64),
+    pass Block{ segment: raw veil_int(1i64, 0i64, 3i64), skip: (raw veil_int(0i64, 0i64, 1i64)) == 1i64, split: (raw veil_int(1i64, 0i64, 1i64)) == 1i64, y_mode: raw veil_int(1i64, 0i64, 3i64),
                 uv_mode: raw veil_int(1i64, 0i64, 3i64), sub: [a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a] };
 };
 
@@ -654,13 +659,17 @@ pub func:encode_harness = int32() never fails {
 func:main = int32(cstring[]:argv) {
     int32:bad = (raw sink_turn_harness()) + (raw sink_turn_90_harness()) + (raw sink_wide_harness()) + (raw sink_reduce_harness()) + (raw netpbm_harness())
               + (raw tga_harness()) + (raw qoi_harness()) + (raw encode_harness()) + (raw bmp_harness()) + (raw png_parse_harness()) + (raw png_icc_harness())
-              + (raw png_palette_harness()) + (raw png_grey_harness()) + (raw png_rgb_harness()) + (raw png_rgba_harness()) + (raw png_wide_harness())
+              + (raw png_palette_harness()) + (raw png_indexed_harness()) + (raw png_grey_harness()) + (raw png_rgb_harness()) + (raw png_rgba_harness()) + (raw png_wide_harness())
               + (raw png_grey_alpha_harness()) + (raw apng_harness()) + (raw canvas_harness()) + (raw canvas_wide_harness()) + (raw icon_harness()) + (raw gif_parse_harness())
               + (raw gif_harness()) + (raw jpeg_parse_harness()) + (raw jpeg_tables_harness()) + (raw jpeg_block_harness())
               + (raw jpeg_rows_harness()) + (raw jpeg_rows_more_harness()) + (raw jpeg_harness()) + (raw jpeg_grey_harness()) + (raw jpeg_pro_harness())
               + (raw jpeg_cmyk_harness()) + (raw webp_parse_harness()) + (raw vp8l_codes_harness()) + (raw vp8l_transforms_harness())
               + (raw vp8l_pixels_harness()) + (raw vp8l_harness()) + (raw vp8_header_harness()) + (raw vp8_block_harness()) + (raw vp8_draw_harness())
-              + (raw vp8_filter_harness()) + (raw vp8_harness()) + (raw webp_alpha_harness()) + (raw webp_harness());
+              + (raw vp8_filter_harness()) + (raw vp8_harness()) + (raw webp_alpha_harness()) + (raw webp_harness())
+              + (raw facade_harness()) + (raw facade_sizes_harness()) + (raw facade_parts_harness()) + (raw facade_film_harness()) + (raw icc_harness()) + (raw icc_jpeg_harness()) + (raw images_harness())
+              + (raw resample_larger_harness()) + (raw resample_smaller_harness()) + (raw resample_harness()) + (raw resample_box_harness())
+              + (raw blit_harness()) + (raw blit_table_harness()) + (raw turn_harness()) + (raw probe_harness()) + (raw png_encode_harness())
+              + (raw png_encode_wide_harness());
     exit bad;
 };
 
@@ -794,5 +803,212 @@ pub func:turn_harness = int32() never fails {
     drop turning(6i64, PixelFormat.Rgb8Srgb);
     drop turning(7i64, PixelFormat.Bgra8Premul);
     drop turning(8i64, PixelFormat.Bgra8Premul);
+    pass 0i32;
+};
+
+// What a file is, from any bytes.
+pub func:probe_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    discard(raw probe_image(src[0i64...n]));
+    discard(raw probe_as(ImgFormat.Tga, src[0i64...n]));
+    pass 0i32;
+};
+
+// The encoder of PNG, with an encoder for deflate that takes and gives any number of bytes.
+pub func:deflate_model = ZStep(Deflater->:f, fixed uint8[]:src, uint8[]:dst, bool:is_last) never fails {
+    int64:how = raw veil_int(0i64, 0i64, 2i64);
+    pass ZStep{ status: (is (how == 1i64) : ImgStatus.ErrCorruptData : ImgStatus.Ok), bytes_read: raw veil_int(0i64, 0i64, src.len),
+                bytes_written: raw veil_int(0i64, 0i64, dst.len), done: how == 2i64 };
+};
+pub func:filter_model = bool(uint8[]:rows, int64:at, int64:above, int64:n, int64:step, uint8[]:one, uint8[]:two) never fails {
+    pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64);
+};
+func:png_of = NIL(PixelFormat:f) never fails {
+    ImageSurface:info = raw surface(f);
+    buffer:px = buffer_new(info.byte_len);
+    drop veil_bytes(px[0i64...info.byte_len]);
+    int64:most = raw png_bound(5i64, 3i64, f);
+    buffer:dst = buffer_new(most);
+    discard(raw png_encode(info, px[0i64...info.byte_len], 1i32, dst[0i64...most]));
+    pass NIL;
+};
+pub func:png_encode_harness = int32() never fails {
+    drop png_of(PixelFormat.R8Unorm);
+    drop png_of(PixelFormat.Bgra8Premul);
+    pass 0i32;
+};
+pub func:png_encode_wide_harness = int32() never fails {
+    drop png_of(PixelFormat.Rgba16Unorm);
+    drop png_of(PixelFormat.RgbaQ16Linear);
+    pass 0i32;
+};
+
+// Profiles. That of a JPEG file goes into room of any size, and for the others `inflate_profile` and the containers are covered above.
+pub func:inflated_model = buffer(fixed uint8[]:data, Budget->:b) never fails { pass buffer_new(512i64); };
+pub func:parts_model = int64(fixed uint8[]:src, uint8[]:out, bool:fill) never fails { pass 200i64; };
+pub func:webp_info_model = WebpInfo(fixed uint8[]:file) never fails {
+    WebpInfo:p = raw webp_error(ImgStatus.Ok);
+    p.icc_at = raw veil_int(9i64, -9i64, 999i64);
+    p.icc_len = 128i64;
+    pass p;
+};
+pub func:icc_harness = int32() never fails {
+    buffer:src = buffer_new(300i64);
+    drop veil_bytes(src[0i64...300i64]);
+    int64:n = raw veil_int(300i64, 0i64, 300i64);
+    Budget:b = raw budget();
+    buffer:room = buffer_new(64i64);
+    discard(raw icc_parts(src[0i64...n], room[0i64...64i64], true));
+    buffer:png = raw png_icc(src[0i64...n], @b);
+    buffer:icon = raw icon_icc(src[0i64...n], 0i64, @b);
+    buffer:web = raw webp_icc(src[0i64...n], @b);
+    if (png.len + icon.len + web.len < 0i64) { pass 1i32; }
+    pass 0i32;
+};
+pub func:icc_jpeg_harness = int32() never fails {
+    buffer:src = raw any_file();
+    Budget:b = raw budget();
+    buffer:icc = raw jpeg_icc(src[0i64...ROOM], @b);
+    if (icc.len < 0i64) { pass 1i32; }
+    pass 0i32;
+};
+
+// From a parsed file to its first image or a frame. The pixels are covered above.
+pub func:gif_image_model = ImgStatus(fixed uint8[]:src, GifInfo:p, GifImage:g, int64:x0, int64:y0, RowSink->:k, Budget->:b) never fails { pass ImgStatus.Ok; };
+pub func:jpeg_image_model = ImgStatus(fixed uint8[]:src, JpegInfo:p, RowSink->:k, Budget->:b) never fails { pass ImgStatus.Ok; };
+pub func:png_image_model = ImgStatus(fixed uint8[]:src, PngInfo:p, Feed->:f, RowSink->:k, Budget->:b) never fails { pass ImgStatus.Ok; };
+pub func:webp_image_model = ImgStatus(fixed uint8[]:src, WebpImage:m, Area:at, RowSink->:k, Budget->:b) never fails { pass ImgStatus.Ok; };
+pub func:images_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    Budget:b = raw budget();
+    RowSink:k = raw plain_sink(5i64, 3i64);
+    FrameHead:f = raw no_frame(ImgStatus.Ok);
+    f.data = raw veil_int(9i64, -1i64, 999i64);
+    f.extra = raw veil_int(9i64, -1i64, 999i64);
+    PngInfo:p = raw png_error(ImgStatus.Ok);
+    p.w = 5i64;
+    p.h = 3i64;
+    p.kind = 6i64;
+    p.depth = 8i64;
+    p.bits = 32i64;
+    discard(raw gif_decode(src[0i64...n], @k, @b));
+    discard(raw gif_frame_decode(src[0i64...n], raw gif_canvas(src[0i64...n], 5i64, 3i64), f, @k, @b));
+    discard(raw jpeg_decode(src[0i64...n], @k, @b));
+    discard(raw png_decode(src[0i64...n], @k, @b));
+    discard(raw png_frame_decode(src[0i64...n], p, f, @k, @b));
+    discard(raw webp_decode(src[0i64...n], @k, @b));
+    discard(raw webp_frame_decode(src[0i64...n], f, @k, @b));
+    pass 0i32;
+};
+
+// The facade, with a file of 5 x 3 pixels whose header, pixels and frames are whatever the codecs may answer, and with a session whose lists
+// don't grow.
+func:either = bool() never fails { pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64); };
+func:some_status = ImgStatus() never fails { pass (is (raw either()) : ImgStatus.Ok : ImgStatus.ErrCorruptData); };
+pub func:head_model = ImageHead(ImgFormat:f, fixed uint8[]:src, int64:target) never fails {
+    ImageHead:h = raw head_of(raw some_status(), ImgFormat.Gif, 5i64, 3i64, 8i64, 4i64, true);
+    h.hot_x = raw veil_int(1i64, 0i64, 4i64);
+    h.hot_y = raw veil_int(1i64, 0i64, 2i64);
+    h.color_flags = (raw veil_int(3i64, 0i64, 3i64)) =>! uint8;
+    pass h;
+};
+pub func:probe_model = ImgHeaderInfo(fixed uint8[]:bytes) never fails { pass (raw head_model(ImgFormat.Gif, bytes, 0i64)).info; };
+pub func:decode_model = ImgStatus(ImgFormat:f, fixed uint8[]:src, int64:target, RowSink->:k, Budget->:b) never fails { pass (raw some_status()); };
+pub func:profile_of_model = buffer(ImgFormat:f, fixed uint8[]:src, int64:target, Budget->:b) never fails { pass buffer_new(200i64); };
+pub func:rows_model = NIL(uint8[]:out, int64:stride, PixelFormat:format, fixed uint8[]:px, ImageSurface:info, Axis:ax, Axis:ay, ResampleFilter:f) never fails { pass NIL; };
+pub func:blit_model = bool(uint8[]:dst, Raster:d, int64:x, int64:y, fixed uint8[]:src, Raster:s, Area:from, BlitMode:mode) never fails { pass true; };
+pub func:turned_model = bool(uint8[]:dst, Raster:d, fixed uint8[]:src, Raster:s, int64:turn) never fails { pass true; };
+pub func:convert_model = NIL(uint8[]:dst, fixed uint8[]:src, int64:n, PixelFormat:from, PixelFormat:to, uint8[]:eight) never fails { pass NIL; };
+pub func:pixels_of_model = uint8[](ImgSession->:s, ImageId:id) never fails { pass s.icc[0i64][0i64...0i64]; };      // tests/wp01_session.npk proves it
+pub func:encoded_model = EncodeResult(ImageSurface:info, fixed uint8[]:px, uint8[]:dst) never fails { pass EncodeResult{ status: raw some_status(), bytes_written: 9i64 }; };
+pub func:encoded_png_model = EncodeResult(ImageSurface:info, fixed uint8[]:px, int32:level, uint8[]:dst) never fails { pass (raw encoded_model(info, px, dst)); };
+pub func:encoded_or_model = EncodeResult(ImageSurface:info, fixed uint8[]:px, bool:how, uint8[]:dst) never fails { pass (raw encoded_model(info, px, dst)); };
+func:opened = DecodeOptions() never fails {
+    pass DecodeOptions{ out_format: PixelFormat.Bgra8Premul, apply_orientation: raw either(), reduce_log2: 0i32, icon_target_px: 0i32 };
+};
+pub func:facade_harness = int32() never fails {
+    buffer:src = raw any_file();
+    fixed uint8[]:file = src[0i64...ROOM];
+    ImageLimits:lim = DEFAULT_GUI_IMAGE_LIMITS;
+    ImgSession:s = raw session_new();
+    DecodeResult:a = raw decode_auto(@s, file, lim, raw opened());
+    drop image_release(@s, a.image);
+    a = raw decode_font_bitmap_strike(@s, is (raw either()) : StrikeKind.Png : StrikeKind.Tiff, file, lim);
+    drop image_release(@s, a.image);
+    pass 0i32;
+};
+// An image that is there, and what can be made of it.
+func:with_image = NIL(int64:what) never fails {
+    buffer:src = raw any_file();
+    ImageLimits:lim = DEFAULT_GUI_IMAGE_LIMITS;
+    ImgSession:s = raw session_new();
+    ImageId:a = (raw import_raw(@s, PixelFormat.Bgra8Premul, 5i32, 3i32, 20i32, src[0i64...ROOM], lim, PixelFormat.Bgra8Premul)).image;
+    DecodeResult:b = DecodeResult{ status: ImgStatus.Ok, image: NO_IMAGE, warnings: 0u32 };
+    pick (what) {
+        (0i64) { b = raw resample(@s, a, 7i32, 4i32, ResampleFilter.Mitchell, lim, PixelFormat.Rgb8Srgb); },
+        (1i64) { b = raw mip_level(@s, a, 1i64, lim, PixelFormat.R8Unorm); },
+        (2i64) { b = raw image_crop(@s, a, Area{ x: 1i64, y: 1i64, w: 2i64, h: 2i64 }, lim); },
+        (3i64) { b = raw image_turn(@s, a, 6i64, lim); },
+        (4i64) {
+            int64:most = (raw encode_png_bound(5i32, 3i32, PixelFormat.Bgra8Premul)) + (raw encode_qoi_bound(5i32, 3i32, PixelFormat.Bgra8Premul))
+                         + (raw encode_tga_bound(5i32, 3i32, PixelFormat.Bgra8Premul)) + (raw encode_netpbm_bound(5i32, 3i32, PixelFormat.Bgra8Premul));
+            buffer:out = buffer_new(most);
+            discard(raw encode_png(@s, a, 6i32, out[0i64...most]));
+            discard(raw encode_qoi(@s, a, out[0i64...most]));
+            discard(raw encode_tga(@s, a, true, out[0i64...most]));
+            discard(raw encode_netpbm(@s, NO_IMAGE, out[0i64...most]));
+        },
+        (*)    { discard(raw decode_into(@s, a, ImgFormat.Gif, src[0i64...ROOM], lim, raw opened())); }
+    }
+    drop image_release(@s, b.image);
+    drop image_release(@s, a);
+    pass NIL;
+};
+pub func:facade_sizes_harness = int32() never fails {
+    drop with_image(0i64);
+    drop with_image(1i64);
+    if ((raw mip_levels(5i32, 3i32)) != 3i64) { pass 1i32; }
+    pass 0i32;
+};
+pub func:facade_parts_harness = int32() never fails {
+    drop with_image(2i64);
+    drop with_image(3i64);
+    drop with_image(4i64);
+    drop with_image(5i64);
+    pass 0i32;
+};
+
+// An animation from its opening to its end: a GIF with frames of 2 x 2 pixels anywhere, each with any fate.
+pub func:good_head_model = ImageHead(ImgFormat:f, fixed uint8[]:src, int64:target) never fails { pass (raw head_of(ImgStatus.Ok, ImgFormat.Gif, 5i64, 3i64, 8i64, 4i64, true)); };
+pub func:good_probe_model = ImgHeaderInfo(fixed uint8[]:bytes) never fails { pass (raw good_head_model(ImgFormat.Gif, bytes, 0i64)).info; };
+pub func:gif_info_model = GifInfo(fixed uint8[]:src) never fails {
+    GifInfo:p = raw gif_canvas(src, 5i64, 3i64);
+    p.frames = 3i64;
+    p.restores = true;
+    pass p;
+};
+pub func:frame_model = FrameHead(AnimState:a, fixed uint8[]:src, int64:pos) never fails {
+    FrameHead:f = raw no_frame(raw some_status());
+    f.area = Area{ x: raw veil_int(1i64, -9i64, 99i64), y: raw veil_int(1i64, -9i64, 99i64), w: 2i64, h: 2i64 };
+    f.disposal = is (raw either()) : Disposal.Restore : (is (raw either()) : Disposal.Clear : Disposal.Keep);
+    f.is_last = raw either();
+    pass f;
+};
+pub func:frame_pixels_model = ImgStatus(AnimState:a, fixed uint8[]:src, FrameHead:f, RowSink->:k, Budget->:b) never fails { pass (raw some_status()); };
+pub func:clear_model = NIL(uint8[]:canvas, int64:w, int64:cell, Area:a) never fails { pass NIL; };
+pub func:copy_model = NIL(uint8[]:to, fixed uint8[]:from, int64:w, int64:cell, Area:a) never fails { pass NIL; };
+pub func:draw_area_model = NIL(uint8[]:canvas, int64:w, int64:cell, Area:a, fixed uint8[]:frame, int64:stride, Blend:blend) never fails { pass NIL; };
+pub func:publish_model = NIL(uint8[]:out, int64:stride, PixelFormat:f, fixed uint8[]:canvas, int64:w, int64:cell, Area:a, ColorMove:color, uint8[]:row, uint8[]:narrow) never fails { pass NIL; };
+pub func:facade_film_harness = int32() never fails {
+    buffer:src = raw any_file();
+    fixed uint8[]:file = src[0i64...ROOM];
+    ImgSession:s = raw session_new();
+    AnimInfo:a = raw anim_open(@s, file, DEFAULT_GUI_IMAGE_LIMITS, PixelFormat.Bgra8Premul);
+    discard(raw anim_next_frame(@s, a.anim, file));
+    discard(raw anim_next_frame(@s, a.anim, file));
+    drop anim_rewind(@s, a.anim);
+    drop anim_close(@s, a.anim);
     pass 0i32;
 };

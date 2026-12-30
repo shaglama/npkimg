@@ -89,7 +89,7 @@ fixed ImageSurface:NO_SURFACE = ImageSurface{
 pub func:session_new = ImgSession() never fails {
     ImgSession:s = ImgSession{ held: 0i64, first_free: 0i64, images: raw list_init::<ImageSlot>(4i64),
                                pixels: raw list_init::<buffer>(4i64), icc: raw list_init::<buffer>(4i64),
-                               anims: raw list_init::<AnimSlot>(1i64), canvas: raw list_init::<buffer>(1i64), saved: raw list_init::<buffer>(1i64) };
+                               anims: raw list_init::<AnimSlot>(2i64), canvas: raw list_init::<buffer>(2i64), saved: raw list_init::<buffer>(2i64) };
     drop list_push(@s.images, ImageSlot{ info: NO_SURFACE, live: false, next_free: 0i64 });
     drop list_push(@s.pixels, buffer_new(0i64));
     drop list_push(@s.icc, buffer_new(0i64));
@@ -146,11 +146,14 @@ pub func:image_release = NIL(ImgSession->:s, ImageId:id) never fails {
     pass NIL;
 };
 
-// Lends out the pixels of slot i, which image_slot has found. Until session_put the image has none. The account doesn't change.
-pub func:session_take = buffer(ImgSession->:s, int64:i) never fails {
-    drop list_push(@s.pixels, buffer_new(0i64));
-    pass (raw list_swap_remove(@s.pixels, i));
+// Takes a buffer out of a list, and leaves an empty one in its place.
+pub func:list_lend = buffer(List<buffer>->:l, int64:i) never fails {
+    drop list_push(l, buffer_new(0i64));
+    pass (raw list_swap_remove(l, i));
 };
+
+// Lends out the pixels of slot i, which image_slot has found. Until they are back the image has none. The account doesn't change.
+pub func:session_take = buffer(ImgSession->:s, int64:i) never fails { pass (raw list_lend(@s.pixels, i)); };
 
 // Gives them back, or others of the same length. The profile that the image had is dropped.
 pub func:session_put = NIL(ImgSession->:s, int64:i, ImageSurface:info, move buffer:pixels) never fails {

@@ -1,0 +1,7 @@
+{
+  "npk.compress_port.inflate_step": 1,
+  "npk.npkimg_api.decode_to": 1,
+  "npk.png_apng.decode_plain": 1,
+  "npk.png_apng.expand": 2,
+  "npk.webp_vp8.vp8_planes": 1
+}

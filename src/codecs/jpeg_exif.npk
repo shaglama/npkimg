@@ -134,42 +134,40 @@ pub func:jpeg_head = ImageHead(fixed uint8[]:src) never fails {
     pass h;
 };
 
-// The profile, which can be spread over up to 255 segments. They have to be in order and complete.
-pub func:jpeg_icc = buffer(fixed uint8[]:src, Budget->:b) never fails {
-    int64:round = 0i64;
-    int64:size = 0i64;
-    buffer:out = buffer_new(0i64);
-    while (round < 2i64) decreases (2i64 - round) {             // first how long it is, then the bytes
-        int64:pos = 2i64;
-        int64:to = 0i64;
-        int64:number = 0i64;
-        int64:total = 0i64;
-        while (pos < src.len) decreases (src.len - pos) {
-            Segment:s = raw next_segment(src, pos);
-            if ((s.kind == 0i64) || (s.kind == SOS) || (!s.whole)) { break; }
-            if ((s.kind == APP2) && (s.len > 14i64)) {
-                if (raw starts_with(src, s.at, "ICC_PROFILE")) {
-                    number = number + 1i64;
-                    total = src[s.at + 13i64] => int64;
-                    if ((src[s.at + 12i64] => int64) != number) { pass buffer_new(0i64); }
-                    int64:n = s.len - 14i64;
-                    if (round == 1i64) {
-                        if (to + n > out.len) { pass buffer_new(0i64); }
-                        drop copy_bytes(out[0i64...out.len], to, src, s.at + 14i64, n);
-                    }
-                    to = to + n;
+// A profile can be spread over up to 255 segments, in order. Copies the parts to `out` when `fill` is set, and gives the bytes of all, or 0
+// when one is missing or too much for `out`.
+pub func:icc_parts = int64(fixed uint8[]:src, uint8[]:out, bool:fill) never fails {
+    int64:pos = 2i64;
+    int64:to = 0i64;
+    int64:number = 0i64;
+    int64:total = 0i64;
+    while (pos < src.len) decreases (src.len - pos) {
+        Segment:s = raw next_segment(src, pos);
+        if ((s.kind == 0i64) || (s.kind == SOS) || (!s.whole)) { break; }
+        if ((s.kind == APP2) && (s.len > 14i64)) {
+            if (raw starts_with(src, s.at, "ICC_PROFILE")) {
+                number = number + 1i64;
+                if (number == 1i64) { total = src[s.at + 13i64] => int64; }
+                if (((src[s.at + 12i64] => int64) != number) || ((src[s.at + 13i64] => int64) != total)) { pass 0i64; }
+                int64:n = s.len - 14i64;
+                if (fill) {
+                    if (to + n > out.len) { pass 0i64; }
+                    drop copy_bytes(out, to, src, s.at + 14i64, n);
                 }
+                to = to + n;
             }
-            pos = s.at + s.len;
         }
-        if ((number != total) || (to < 128i64) || (to > MAX_ICC)) { pass buffer_new(0i64); }
-        if (round == 0i64) {
-            size = to;
-            if (!(raw charge(b, size))) { pass buffer_new(0i64); }
-            out = buffer_new(size);
-        }
-        round = round + 1i64;
+        pos = s.at + s.len;
     }
+    pass (is (number == total) : to : 0i64);
+};
+
+pub func:jpeg_icc = buffer(fixed uint8[]:src, Budget->:b) never fails {
+    buffer:none = buffer_new(1i64);
+    int64:size = raw icc_parts(src, none[0i64...0i64], false);
+    if ((size < 128i64) || (size > MAX_ICC) || (!(raw charge(b, size)))) { pass buffer_new(0i64); }
+    buffer:out = buffer_new(size);
+    if ((raw icc_parts(src, out[0i64...size], true)) != size) { pass buffer_new(0i64); }
     pass out;
 };
 

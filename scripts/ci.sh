@@ -2,7 +2,7 @@
 # scripts/ci.sh [--part K/N]
 #
 # Every gate of npkimg: the Phase-0 seed, the proof gate, and one suite for each work package. What a suite checks is
-# written at its top. --part 2/3 runs every third step, beginning with the second: three machines share the work.
+# written at its top. --part 2/4 runs every fourth step, beginning with the second: four machines share the work.
 #
 # npkcompress has to be checked out next to this repository. NIKOS is needed too: where it is not installed, as on hosted
 # runners, NPKIMG_ALLOW_NO_NIKOS=1 leaves the proofs out and says so; everything else runs.
@@ -47,6 +47,7 @@ if (( has_nikos )); then
 else
     step "Phase-0 seed (AT-IMG-01), without NIKOS" bash scripts/verify_seed.sh
 fi
+step "the blueprint, the code and this script agree" python3 -B tests/check_npkimg_plan.py
 step "WP-01 session, handles and quota (AT-IMG-02)" python3 -B tests/wp01_session.py
 step "WP-02 formats, limits and byte helpers" python3 -B tests/wp02_contracts.py
 step "WP-03 npkcompress through one file (AT-IMG-04, AT-IMG-23)" python3 -B tests/wp03_compress.py
@@ -70,8 +71,13 @@ step "WP-23 images in other sizes (AT-IMG-17)" python3 -B tests/wp23_resample.py
 step "WP-24 parts, blends, borders, frames and turns (AT-IMG-18)" python3 -B tests/wp24_blit.py
 step "WP-25 atlas packer (AT-IMG-19)" python3 -B tests/wp25_atlas.py
 step "WP-26 facade and command line (AT-IMG-20)" python3 -B tests/wp26_facade.py
+step "random files against the references" python3 -B tests/differential_oracle.py
+step "CVE reproducers, bombs and damaged files (AT-IMG-21)" python3 -B tests/cve_bomb_regression.py
+step "no floating point, no recursion, a harness for every function (AT-IMG-22)" python3 -B tests/wp27_proofs.py --only code
+step "Z3 on the obligations of the compiler (AT-IMG-22)" python3 -B tests/wp27_proofs.py --only z3
+step "speed next to Pillow and qoi (AT-IMG-24)" python3 -B tests/bench_decode.py
 if (( has_nikos )); then
-    step "proofs: every codec with a file of any bytes" python3 -B tests/proofs.py
+    step "NIKOS on the whole library, with files of any bytes (AT-IMG-22)" python3 -B tests/wp27_proofs.py --only nikos
 fi
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

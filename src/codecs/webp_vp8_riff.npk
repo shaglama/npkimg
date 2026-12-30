@@ -154,7 +154,8 @@ pub func:webp_head = ImageHead(fixed uint8[]:src) never fails {
 
 pub func:webp_icc = buffer(fixed uint8[]:src, Budget->:b) never fails {
     WebpInfo:p = raw webp_parse(src);
-    if ((p.icc_len < 128i64) || (p.icc_len > MAX_ICC) || (!(raw charge(b, p.icc_len)))) { pass buffer_new(0i64); }
+    if ((p.icc_len < 128i64) || (p.icc_len > MAX_ICC) || (p.icc_at < 0i64) || (p.icc_at > src.len - p.icc_len)) { pass buffer_new(0i64); }
+    if (!(raw charge(b, p.icc_len))) { pass buffer_new(0i64); }
     buffer:out = buffer_new(p.icc_len);
     drop copy_bytes(out[0i64...p.icc_len], 0i64, src, p.icc_at, p.icc_len);
     pass out;

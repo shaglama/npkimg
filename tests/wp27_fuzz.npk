@@ -1,0 +1,194 @@
+mod:wp27_fuzz;
+
+// Damages files in many ways and decodes what comes out, with the rules that hold for every file: no trap, no more bytes than allowed at
+// any end of a call, and none left when all is released. A case is a format (0: found by its mark), a seed, how many files to make, the quota,
+// whether to play animations and how long the mark of the format is, which stays in most files, and then the file to damage. The answer: how many were decoded, a checksum of everything that came out, and how
+// many took longer than a second; as bytes how often each status was, in 8 bytes each.
+use "../src/api/npkimg_api.npk".*;
+use "../src/session/byte_cursor.npk".*;
+use "../src/contracts/compress_port.npk".{CRC32_INIT, crc32_update};
+use "./batch.npk".*;
+
+fixed ImgFormat[11]:FORMATS = [ImgFormat.Unknown, ImgFormat.Netpbm, ImgFormat.Tga, ImgFormat.Qoi, ImgFormat.Bmp, ImgFormat.Ico, ImgFormat.Cur,
+                               ImgFormat.Png, ImgFormat.Gif, ImgFormat.Jpeg, ImgFormat.Webp];
+fixed int64:STATUSES = 64i64;
+fixed uint32[8]:EDGES = [0u32, 1u32, 127u32, 128u32, 255u32, 65535u32, 2147483647u32, 4294967295u32];
+
+struct:Random = { uint64:state; };
+
+// A number from 0 to n - 1
+func:pick_one = int64(Random->:r, int64:n) never fails {
+    r.state = r.state ^ (r.state << 13u64);
+    r.state = r.state ^ (r.state >> 7u64);
+    r.state = r.state ^ (r.state << 17u64);
+    if (n <= 0i64) { pass 0i64; }
+    pass (((r.state >> 11u64) =>! int64) % n);
+};
+
+// Changes some bytes, and gives the length that the file has now.
+func:damage = int64(Random->:r, uint8[]:b) never fails {
+    int64:n = b.len;
+    int64:left = is ((raw pick_one(r, 16i64)) == 0i64) : 40i64 : (1i64 + (raw pick_one(r, 4i64)));
+    while ((left > 0i64) && (n > 0i64)) decreases left {
+        int64:reach = is ((raw pick_one(r, 2i64)) == 0i64) : 64i64 : n;         // headers get as much as all the rest
+        int64:at = raw pick_one(r, is (reach < n) : reach : n);
+        int64:room = is (n - at < 12i64) : (n - at) : 12i64;
+        pick (raw pick_one(r, 12i64)) {
+            (0i64) { b[at] = b[at] ^ ((1i64 << (raw pick_one(r, 8i64))) =>! uint8); },
+            (1i64) { b[at] = EDGES[raw pick_one(r, 5i64)] =>! uint8; },
+            (2i64) { n = raw pick_one(r, n) + 1i64; },
+            (3i64) {                                                                // a piece again in another place
+                int64:from = raw pick_one(r, n);
+                int64:size = 1i64 + (raw pick_one(r, 32i64));
+                int64:i = 0i64;
+                while ((i < size) && (from + i < n) && (at + i < n)) decreases (size - i) { b[at + i] = b[from + i]; i = i + 1i64; }
+            },
+            (4i64) { drop fill_bytes(b[at...(at + 1i64 + (raw pick_one(r, room)))], (raw pick_one(r, 256i64)) =>! uint8); },
+            (5i64) {                                                                // a number at the edge, in either order of bytes
+                if (room >= 4i64) {
+                    uint32:v = EDGES[raw pick_one(r, 8i64)] +% ((raw pick_one(r, 3i64)) =>! uint32) -% 1u32;
+                    if ((raw pick_one(r, 2i64)) == 0i64) { v = (v << 24u32) | ((v & 65280u32) << 8u32) | ((v >> 8u32) & 65280u32) | (v >> 24u32); }
+                    drop store_le32(b, at, v);
+                }
+            },
+            (*) { b[at] = (raw pick_one(r, 256i64)) =>! uint8; }
+        }
+        left = left - 1i64;
+    }
+    pass n;
+};
+
+func:be32_at = int64(fixed uint8[]:b, int64:at) never fails {
+    Cursor:c = raw cursor_at(at);
+    pass (raw be32(@c, b));
+};
+
+// Makes the checksums of a PNG file good again, so that the damage gets to the decoder.
+func:mend_png = NIL(uint8[]:b) never fails {
+    int64:at = 8i64;
+    while (at + 12i64 <= b.len) decreases (b.len - at) {
+        int64:n = raw be32_at(b, at);
+        if (n > b.len - at - 12i64) { pass NIL; }
+        uint32:sum = raw crc32_update(CRC32_INIT, b[(at + 4i64)...(at + 8i64 + n)]);
+        b[at + 8i64 + n] = (sum >> 24u32) =>! uint8;
+        b[at + 9i64 + n] = (sum >> 16u32) =>! uint8;
+        b[at + 10i64 + n] = (sum >> 8u32) =>! uint8;
+        b[at + 11i64 + n] = sum =>! uint8;
+        at = at + 12i64 + n;
+    }
+    pass NIL;
+};
+
+struct:Tally = { int64:good; uint32:sum; int64:slow; int64:broken; buffer:statuses; };
+
+func:note = NIL(Tally->:t, ImgStatus:st) never fails {
+    int64:at = ((st =>! int64) % STATUSES) * 8i64;
+    drop store_le64(t.statuses[0i64...(STATUSES * 8i64)], at, (raw load_le64(t.statuses[0i64...(STATUSES * 8i64)], at)) + 1u64);
+    if (st == ImgStatus.Ok) { t.good = t.good + 1i64; }
+    pass NIL;
+};
+
+func:broken = NIL(Tally->:t, string:rule) never fails { drop say(STDERR, rule); t.broken = t.broken + 1i64; pass NIL; };
+
+func:try_file = NIL(ImgSession->:s, Tally->:t, ImgFormat:f, fixed uint8[]:src, ImageLimits:lim, DecodeOptions:opt) never fails {
+    DecodeResult:r = is (f == ImgFormat.Unknown) : (raw decode_auto(s, src, lim, opt)) : (raw decode_as(s, f, src, lim, opt));
+    drop note(t, r.status);
+    if (s.held > lim.max_alloc_bytes) { drop broken(t, "more bytes than allowed"); }
+    if (r.status == ImgStatus.Ok) {
+        ImageSurface:info = raw image_surface(s, r.image);
+        int64:want = (info.stride_bytes => int64) * (info.height => int64);
+        if ((want != info.byte_len) || ((raw image_pixels(s, r.image)).len != want) || (info.width < 1i32)) { drop broken(t, "an image of another size than it says"); }
+        if ((info.hotspot_x => int32) >= info.width) { drop broken(t, "a hot spot outside of the image"); }
+        t.sum = raw crc32_update(t.sum, raw image_pixels(s, r.image));
+    } else if (r.image.i != 0i64) { drop broken(t, "an image besides an error"); }
+    drop image_release(s, r.image);
+    if (s.held != 0i64) { drop broken(t, "bytes that are held after all"); }
+    pass NIL;
+};
+
+func:play_file = NIL(ImgSession->:s, Tally->:t, fixed uint8[]:src, ImageLimits:lim) never fails {
+    AnimInfo:a = raw anim_open(s, src, lim, PixelFormat.Bgra8Premul);
+    drop note(t, a.status);
+    int64:left = 12i64;
+    while ((a.status == ImgStatus.Ok) && (left > 0i64)) decreases left {
+        left = left - 1i64;
+        AnimFrame:f = raw anim_next_frame(s, a.anim, src);
+        drop note(t, f.status);
+        if (s.held > lim.max_alloc_bytes) { drop broken(t, "an animation with more bytes than allowed"); }
+        if (f.status != ImgStatus.Ok) { left = 0i64; }
+        else {
+            t.sum = raw crc32_update(t.sum, raw image_pixels(s, a.canvas));
+            if (f.is_last) { drop anim_rewind(s, a.anim); }
+        }
+    }
+    drop anim_close(s, a.anim);
+    if (s.held != 0i64) { drop broken(t, "bytes that an animation has left"); }
+    pass NIL;
+};
+
+func:fuzz = int64(int64[6]:n, fixed uint8[]:seed) never fails {
+    Random:r = Random{ state: (n[1i64] =>! uint64) *% 7046029254386353131u64 | 1u64 };
+    ImgFormat:f = FORMATS[n[0i64]];
+    ImageLimits:lim = ImageLimits{ max_width: 4096i64, max_height: 4096i64, max_pixels: 262144i64, max_alloc_bytes: n[3i64], max_anim_frames: 4096i64,
+                                   max_ticks: 30000000i64 };
+    ImgSession:s = raw session_new();
+    Tally:t = Tally{ good: 0i64, sum: CRC32_INIT, slow: 0i64, broken: 0i64, statuses: buffer_new(STATUSES * 8i64) };
+    bool:png = (raw sniff_format(seed)) == ImgFormat.Png;
+    buffer:file = buffer_new(seed.len);
+    int64:i = 0i64;
+    while (i < n[2i64]) decreases (n[2i64] - i) {
+        drop copy_bytes(file[0i64...seed.len], 0i64, seed, 0i64, seed.len);
+        int64:size = seed.len;
+        if (i > 0i64) { size = raw damage(@r, file[0i64...seed.len]); }             // the first one is whole
+        if ((size >= n[5i64]) && ((raw pick_one(@r, 16i64)) != 0i64)) { drop copy_bytes(file[0i64...size], 0i64, seed, 0i64, n[5i64]); }
+        if (png && ((raw pick_one(@r, 8i64)) != 0i64)) { drop mend_png(file[0i64...size]); }
+        int64:begin = mono_now();
+        if ((n[4i64] == 1i64) && (i % 2i64 == 0i64)) { drop play_file(@s, @t, file[0i64...size], lim); }
+        else {
+            DecodeOptions:opt = DecodeOptions{ out_format: (is (i % 3i64 == 0i64) : PixelFormat.Rgb8Srgb : PixelFormat.Bgra8Premul), apply_orientation: true,
+                                               reduce_log2: (is (i % 5i64 == 0i64) : 1i32 : 0i32), icon_target_px: 0i32 };
+            drop try_file(@s, @t, f, file[0i64...size], lim, opt);
+        }
+        if (mono_now() - begin > 1000000000i64) { t.slow = t.slow + 1i64; }
+        i = i + 1i64;
+    }
+    drop answer(t.good, t.sum => int64, t.slow, 0i64, t.statuses[0i64...(STATUSES * 8i64)]);
+    pass t.broken;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) { exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    int64:broken = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        broken = broken + (raw fuzz(c.n, file.bytes[c.from...c.to]));
+        at = c.to;
+    }
+    if (broken != 0i64) { exit 82i32; }
+    if (wild_live_count() != 0i64) { exit 83i32; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
