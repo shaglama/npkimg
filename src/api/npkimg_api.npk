@@ -13,6 +13,7 @@ use "../session/byte_cursor.npk".*;
 use "../session/row_sink.npk".*;
 use "../color/premul_swizzle.npk".*;
 use "../codecs/bmp_ico_cur.npk".*;
+use "../codecs/gif.npk".*;
 use "../codecs/netpbm_tga.npk".*;
 use "../codecs/png_apng.npk".*;
 use "../codecs/qoi.npk".*;
@@ -26,6 +27,7 @@ func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, int64:target, RowS
         (ImgFormat.Ico)    { pass (raw icon_decode(src, target, k, b)); },
         (ImgFormat.Cur)    { pass (raw icon_decode(src, target, k, b)); },
         (ImgFormat.Png)    { pass (raw png_decode(src, k, b)); },
+        (ImgFormat.Gif)    { pass (raw gif_decode(src, k, b)); },
         (*)                { pass ImgStatus.ErrUnsupportedFormat; }
     }
 };
@@ -111,17 +113,24 @@ func:codec_motion = Motion(ImgFormat:f, fixed uint8[]:src) never fails {
         pass Motion{ status: ImgStatus.Ok, cell: is (p.depth == 16i64) : 8i64 : 4i64, frames: a.frames, loops: p.plays, head: p.data + 8i64,
                      start: a.start, restores: a.restores };
     }
+    if (f == ImgFormat.Gif) {
+        GifInfo:g = raw gif_parse(src);
+        if ((g.status != ImgStatus.Ok) || (g.frames <= 1i64)) { still.status = g.status; pass still; }
+        pass Motion{ status: ImgStatus.Ok, cell: 4i64, frames: g.frames, loops: g.loops, head: g.first, start: g.first, restores: g.restores };
+    }
     pass still;
 };
 
 // The frame at `pos`, and its pixels.
 func:codec_frame = FrameHead(AnimState:a, fixed uint8[]:src, int64:pos) never fails {
     if (a.format == ImgFormat.Png) { pass (raw png_frame(src, raw png_parse(src[0i64...a.head]), pos)); }
+    if (a.format == ImgFormat.Gif) { pass (raw gif_frame(src, raw gif_canvas(src, a.w, a.h), pos)); }
     pass (raw no_frame(ImgStatus.ErrUnsupportedFormat));
 };
 
 func:codec_frame_decode = ImgStatus(AnimState:a, fixed uint8[]:src, FrameHead:f, RowSink->:k, Budget->:b) never fails {
     if (a.format == ImgFormat.Png) { pass (raw png_frame_decode(src, raw png_parse(src[0i64...a.head]), f, k, b)); }
+    if (a.format == ImgFormat.Gif) { pass (raw gif_frame_decode(src, raw gif_canvas(src, a.w, a.h), f, k, b)); }
     pass ImgStatus.ErrUnsupportedFormat;
 };
 
@@ -211,7 +220,8 @@ pub func:anim_next_frame = AnimFrame(ImgSession->:s, AnimId:id, fixed uint8[]:by
     drop draw_area(s.canvas[i][0i64...n], a.w, a.cell, f.area, k.out[0i64...k.out.len], k.stride, f.blend);
 
     Area:changed = is (a.index == 0i64) : Area{ x: 0i64, y: 0i64, w: a.w, h: a.h } : (raw union_of(past, f.area));
-    ColorMove:color = raw color_move((raw codec_head(a.format, bytes[0i64...a.head], 0i64)).cicp);
+    ColorMove:color = keep;
+    if (a.format == ImgFormat.Png) { color = raw color_move((raw codec_head(a.format, bytes[0i64...a.head], 0i64)).cicp); }
     buffer:row = buffer_new(a.w * 8i64);
     buffer:narrow = buffer_new(a.w * 4i64);
     int64:o = s.pixels[slot].len;

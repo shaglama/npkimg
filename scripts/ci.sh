@@ -58,6 +58,7 @@ step "WP-11 ICO and CUR (AT-IMG-08)" python3 -B tests/wp11_icons.py
 step "WP-12 PNG filters and Adam7" python3 -B tests/wp12_png_filters.py
 step "WP-13 PNG, both ways (AT-IMG-09, AT-IMG-10)" python3 -B tests/wp13_png.py
 step "WP-14 animated PNG (AT-IMG-11)" python3 -B tests/wp14_apng.py
+step "WP-15, WP-16 GIF (AT-IMG-12)" python3 -B tests/wp15_gif.py
 step "row sink: orientation, reduction and formats" python3 -B tests/wp23_sink.py
 if (( has_nikos )); then
     step "proofs: every codec with a file of any bytes" python3 -B tests/proofs.py

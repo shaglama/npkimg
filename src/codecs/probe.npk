@@ -4,6 +4,7 @@ mod:probe;
 use "../contracts/pixel_types.npk".*;
 use "../session/byte_cursor.npk".*;
 use "./bmp_ico_cur.npk".{bmp_head, icon_head};
+use "./gif.npk".{gif_head};
 use "./netpbm_tga.npk".{netpbm_head, tga_head};
 use "./png_apng.npk".{png_head};
 use "./qoi.npk".{qoi_head};
@@ -54,6 +55,7 @@ pub func:codec_head = ImageHead(ImgFormat:f, fixed uint8[]:src, int64:target) ne
         (ImgFormat.Ico)    { pass (raw icon_head(src, target)); },
         (ImgFormat.Cur)    { pass (raw icon_head(src, target)); },
         (ImgFormat.Png)    { pass (raw png_head(src)); },
+        (ImgFormat.Gif)    { pass (raw gif_head(src)); },
         (*)                { pass (raw bad_head(ImgStatus.ErrUnsupportedFormat, f)); }
     }
 };

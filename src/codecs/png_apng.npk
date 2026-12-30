@@ -241,8 +241,24 @@ pub func:png_head = ImageHead(fixed uint8[]:src) never fails {
     pass h;
 };
 
-// The profile of iCCP: a name of up to 79 bytes and a zero, a zero for the method, then a zlib stream. Empty when it is
-// damaged, or longer than 4 MiB unpacked.
+// The profile in a zlib stream. It begins with its own size. Empty when it is damaged, or longer than 4 MiB.
+pub func:inflate_profile = buffer(fixed uint8[]:data, Budget->:b) never fails {
+    if (!(raw charge(b, INFLATER_BYTES))) { pass buffer_new(0i64); }
+    buffer:first = buffer_new(4i64);
+    Inflater:probe = raw inflate_open(MAX_ICC);
+    ZStep:z = raw inflate_step(@probe, data, first[0i64...4i64], true);
+    Cursor:c = raw cursor_at(0i64);
+    int64:size = raw be32(@c, first[0i64...4i64]);
+    if ((z.bytes_written < 4i64) || (size < 128i64) || (size > MAX_ICC) || (!(raw charge(b, size)))) { drop refund(b, INFLATER_BYTES); pass buffer_new(0i64); }
+    buffer:out = buffer_new(size);
+    Inflater:f = raw inflate_open(size);
+    z = raw inflate_step(@f, data, out[0i64...size], true);
+    drop refund(b, INFLATER_BYTES);
+    if (z.bytes_written != size) { drop refund(b, size); pass buffer_new(0i64); }
+    pass out;
+};
+
+// The profile of iCCP: a name of up to 79 bytes and a zero, a zero for the method, then a zlib stream.
 pub func:png_icc = buffer(fixed uint8[]:src, Budget->:b) never fails {
     PngInfo:p = raw png_parse(src);
     int64:at = p.icc;
@@ -252,20 +268,7 @@ pub func:png_icc = buffer(fixed uint8[]:src, Budget->:b) never fails {
     at = at + 2i64;
     if ((p.icc_len == 0i64) || (name == 0i64) || (name > 79i64) || (at >= stop)) { pass buffer_new(0i64); }
     if (src[at - 1i64] != 0u8) { pass buffer_new(0i64); }
-    // A profile begins with its own size.
-    if (!(raw charge(b, INFLATER_BYTES))) { pass buffer_new(0i64); }
-    buffer:first = buffer_new(4i64);
-    Inflater:probe = raw inflate_open(MAX_ICC);
-    ZStep:z = raw inflate_step(@probe, src[at...stop], first[0i64...4i64], true);
-    Cursor:c = raw cursor_at(0i64);
-    int64:size = raw be32(@c, first[0i64...4i64]);
-    if ((z.bytes_written < 4i64) || (size < 128i64) || (size > MAX_ICC) || (!(raw charge(b, size)))) { drop refund(b, INFLATER_BYTES); pass buffer_new(0i64); }
-    buffer:out = buffer_new(size);
-    Inflater:f = raw inflate_open(size);
-    z = raw inflate_step(@f, src[at...stop], out[0i64...size], true);
-    drop refund(b, INFLATER_BYTES);
-    if (z.bytes_written != size) { drop refund(b, size); pass buffer_new(0i64); }
-    pass out;
+    pass (raw inflate_profile(src[at...stop], b));
 };
 
 // --- Image data ------------------------------------------------------------

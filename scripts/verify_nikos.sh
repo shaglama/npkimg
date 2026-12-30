@@ -83,7 +83,7 @@ name="$(basename "$ir" .ll)"
 for model in "${models[@]}"; do
   type_of() { sed -nE "s/^define ([^@]*)@\"?$1\"?(\(.*\)).*/\1\2/p" "$ir" | sed -E 's/(internal|dso_local) //g'; }
   [[ -n "$(type_of "${model%%=*}")" && "$(type_of "${model%%=*}")" == "$(type_of "${model#*=}")" ]] || die "--model $model: $name has no two functions of the same type with these names"
-  sed -E "/^define /!s/@\"?${model%%=*}\"?\(/@${model#*=}(/g" "$ir" > "$work/model.ll"
+  sed -E "/^define /!s/@\"?${model%%=*}\"?\(/@\"${model#*=}\"(/g" "$ir" > "$work/model.ll"
   mv "$work/model.ll" "$work/$name.ll"
   ir="$work/$name.ll"
 done

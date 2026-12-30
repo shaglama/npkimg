@@ -1,0 +1,270 @@
+mod:gif;
+
+// GIF87a and GIF89a, as browsers show them: the background colour is ignored, and frames are cut at the edge of the canvas.
+use "../session/row_sink.npk".*;
+use "../session/anim_canvas.npk".{Area, Blend, Disposal, FrameHead, no_frame};
+use "../session/byte_cursor.npk".*;
+use "../contracts/compress_port.npk".*;
+
+fixed int64:IMAGE = 44i64;              // the first byte of a block
+fixed int64:EXTENSION = 33i64;
+fixed int64:GRAPHIC_CONTROL = 249i64;   // the second byte of an extension
+fixed int64:APPLICATION = 255i64;
+fixed int64:NO_INDEX = 256i64;          // no colour is transparent
+
+#[derive(Copy)]
+pub struct:GifInfo = {
+    ImgStatus:status;
+    int64:w; int64:h;               // of the canvas
+    int64:palette; int64:colors;    // the one for all images that have none of their own
+    int64:first;                    // the first block after it
+    int64:frames;
+    int64:loops;                    // as stored: 0 = forever. 1 when the file says nothing
+    bool:restores;                  // an image after the first one is to be undone
+    bool:has_alpha;                 // the first image leaves something out
+};
+
+func:gif_error = GifInfo(ImgStatus:s) pure never fails {
+    pass GifInfo{ status: s, w: 0i64, h: 0i64, palette: 0i64, colors: 0i64, first: 0i64, frames: 0i64, loops: 1i64, restores: false, has_alpha: false };
+};
+
+// The place behind the sub-blocks that begin at `pos`: a length, that many bytes, and so on until a length of 0. At the
+// end of the file when they are cut.
+func:skip_blocks = int64(fixed uint8[]:src, int64:pos) never fails {
+    int64:at = pos;
+    while (at < src.len) decreases (src.len - at) {
+        int64:n = src[at] => int64;
+        at = at + 1i64 + n;
+        if (n == 0i64) { pass at; }
+    }
+    pass src.len;
+};
+
+// An image as its descriptor has it. It may reach beyond the canvas.
+#[derive(Copy)]
+pub struct:GifImage = {
+    bool:there;
+    int64:x; int64:y; int64:w; int64:h;
+    bool:interlaced;
+    int64:palette; int64:colors;    // its own, or colors = 0
+    int64:data; int64:data_end;     // the code size and the blocks
+    int64:clear;                    // the transparent colour, or NO_INDEX
+    int64:disposal;                 // as stored, 0 to 7
+    int64:delay;                    // in hundredths of a second
+    int64:next;
+};
+
+pub fixed GifImage:NO_IMAGE_HERE = GifImage{ there: false, x: 0i64, y: 0i64, w: 0i64, h: 0i64, interlaced: false, palette: 0i64, colors: 0i64, data: 0i64,
+                                         data_end: 0i64, clear: 256i64, disposal: 0i64, delay: 0i64, next: 0i64 };
+
+// The next image from `pos` on, with what the extension before it says. `loops` gets the loop count when an extension on the way
+// has one.
+func:next_image = GifImage(fixed uint8[]:src, int64:pos, int64->:loops) never fails {
+    GifImage:g = NO_IMAGE_HERE;
+    int64:at = pos;
+    while (at < src.len) decreases (src.len - at) {
+        int64:kind = src[at] => int64;
+        Cursor:c = raw cursor_at(at + 1i64);
+        if (kind == EXTENSION) {
+            int64:label = raw u8(@c, src);
+            int64:size = raw u8(@c, src);
+            if (label == GRAPHIC_CONTROL) {
+                int64:flags = raw u8(@c, src);
+                int64:delay = raw le16(@c, src);
+                int64:index = raw u8(@c, src);
+                if ((size >= 4i64) && (!c.short)) {
+                    g.disposal = (flags >> 2i64) & 7i64;
+                    g.delay = delay;
+                    g.clear = is ((flags & 1i64) == 1i64) : index : NO_INDEX;
+                }
+            } else if ((label == APPLICATION) && (size == 11i64)) {
+                if ((raw starts_with(src, at + 3i64, "NETSCAPE2.0")) || (raw starts_with(src, at + 3i64, "ANIMEXTS1.0"))) {
+                    c = raw cursor_at(at + 14i64);
+                    int64:length = raw u8(@c, src);
+                    int64:id = raw u8(@c, src);
+                    int64:count = raw le16(@c, src);
+                    if ((length == 3i64) && (id == 1i64) && (!c.short)) { <-loops = count; }
+                }
+            }
+            at = raw skip_blocks(src, is (at + 2i64 < src.len) : (at + 2i64) : src.len);
+        } else if (kind == IMAGE) {
+            g.x = raw le16(@c, src);
+            g.y = raw le16(@c, src);
+            g.w = raw le16(@c, src);
+            g.h = raw le16(@c, src);
+            int64:flags = raw u8(@c, src);
+            if (c.short) { pass NO_IMAGE_HERE; }
+            g.interlaced = (flags & 64i64) != 0i64;
+            g.palette = c.pos;
+            if ((flags & 128i64) != 0i64) { g.colors = 2i64 << (flags & 7i64); }
+            g.data = c.pos + g.colors * 3i64;
+            if (g.data >= src.len) { pass NO_IMAGE_HERE; }
+            g.data_end = raw skip_blocks(src, g.data + 1i64);
+            g.next = g.data_end;
+            g.there = true;
+            pass g;
+        } else if (kind == 0i64) {
+            at = at + 1i64;                         // a stray terminator, which some programs write
+        } else {
+            pass NO_IMAGE_HERE;                     // the trailer, or something that no reader understands
+        }
+    }
+    pass NO_IMAGE_HERE;
+};
+
+// Goes through all blocks once.
+pub func:gif_parse = GifInfo(fixed uint8[]:src) never fails {
+    if (!((raw starts_with(src, 0i64, "GIF87a")) || (raw starts_with(src, 0i64, "GIF89a")))) {
+        pass (raw gif_error(is (src.len < 6i64) : ImgStatus.ErrTruncatedHeader : ImgStatus.ErrUnknownFormat));
+    }
+    Cursor:c = raw cursor_at(6i64);
+    GifInfo:p = raw gif_error(ImgStatus.Ok);
+    p.w = raw le16(@c, src);
+    p.h = raw le16(@c, src);
+    int64:flags = raw u8(@c, src);
+    discard(raw le16(@c, src));                     // the background and the shape of a pixel
+    if ((flags & 128i64) != 0i64) { p.colors = 2i64 << (flags & 7i64); }
+    p.palette = 13i64;
+    p.first = 13i64 + p.colors * 3i64;
+    if (c.short) { pass (raw gif_error(ImgStatus.ErrTruncatedHeader)); }
+    int64:at = p.first;
+    int64:loops = 1i64;
+    while (at < src.len) decreases (src.len - at) {
+        GifImage:g = raw next_image(src, at, @loops);
+        if (!g.there) { break; }
+        if (p.frames == 0i64) {
+            // Some files have a canvas without a size, or one that is smaller than their only image.
+            bool:larger = (g.x == 0i64) && (g.y == 0i64) && ((g.w > p.w) || (g.h > p.h));
+            if ((p.w == 0i64) || (p.h == 0i64) || larger) { p.w = g.w; p.h = g.h; }
+            p.has_alpha = (g.clear != NO_INDEX) || (g.x > 0i64) || (g.y > 0i64) || (g.w < p.w) || (g.h < p.h);
+        } else if (g.disposal == 3i64) { p.restores = true; }
+        p.frames = p.frames + 1i64;
+        at = g.next;
+    }
+    p.loops = loops;
+    if ((p.w == 0i64) || (p.h == 0i64)) { pass (raw gif_error(is (p.frames == 0i64) : ImgStatus.ErrTruncatedHeader : ImgStatus.ErrInvalidDimensions)); }
+    pass p;
+};
+
+pub func:gif_head = ImageHead(fixed uint8[]:src) never fails {
+    GifInfo:p = raw gif_parse(src);
+    if (p.status != ImgStatus.Ok) { pass (raw bad_head(p.status, ImgFormat.Gif)); }
+    ImageHead:h = raw head_of(ImgStatus.Ok, ImgFormat.Gif, p.w, p.h, 8i64, is (p.has_alpha) : 4i64 : 3i64, p.has_alpha);
+    h.info.is_animated = p.frames > 1i64;
+    pass h;
+};
+
+func:clip = Area(GifImage:g, int64:w, int64:h) pure never fails {
+    int64:right = is (g.x + g.w < w) : (g.x + g.w) : w;
+    int64:low = is (g.y + g.h < h) : (g.y + g.h) : h;
+    if ((g.x >= right) || (g.y >= low)) { pass Area{ x: 0i64, y: 0i64, w: 0i64, h: 0i64 }; }
+    pass Area{ x: g.x, y: g.y, w: right - g.x, h: low - g.y };
+};
+
+// Where row y of an interlaced image is among the rows of the file: every 8th row comes first, then those halfway between, and so on.
+func:laced_place = int64(int64:y, int64:h) pure never fails {
+    int64:first = (h + 7i64) >> 3i64;
+    if ((y & 7i64) == 0i64) { pass (y >> 3i64); }
+    int64:second = (h + 3i64) >> 3i64;
+    if ((y & 7i64) == 4i64) { pass (first + (y >> 3i64)); }
+    int64:third = (h + 1i64) >> 2i64;
+    if ((y & 3i64) == 2i64) { pass (first + second + (y >> 2i64)); }
+    pass (first + second + third + (y >> 1i64));
+};
+
+// Draws an image into rows of the sink, whose first pixel is pixel (x0, y0) of the canvas. What the image leaves out is transparent.
+pub func:draw_image = ImgStatus(fixed uint8[]:src, GifInfo:p, GifImage:g, int64:x0, int64:y0, RowSink->:k, Budget->:b) never fails {
+    int64:cells = g.w * g.h;
+    int64:row_bytes = k.w * 4i64;
+    if (!((raw charge(b, cells)) && (raw charge(b, LZW_BYTES + row_bytes)))) { pass ImgStatus.ErrQuotaExceeded; }
+    if (!(raw spend(b, cells + k.w * k.h))) { pass ImgStatus.ErrTickBudgetExceeded; }
+    buffer:index = buffer_new(cells);
+    buffer:row = buffer_new(row_bytes);
+    ZStep:z = raw lzw_all(src[g.data...g.data_end], index[0i64...cells]);
+    if (z.status == ImgStatus.ErrCompressedSizeMismatch) { k.warnings = k.warnings | WARN_TRAILING_DATA; }      // more pixels than it has room for
+    else if (z.bytes_written < cells) {
+        if (z.bytes_written == 0i64) { pass (is (z.status == ImgStatus.Ok) : ImgStatus.ErrTruncatedData : z.status); }
+        k.warnings = k.warnings | WARN_MISSING_DATA;
+    }
+    int64:palette = is (g.colors > 0i64) : g.palette : p.palette;
+    int64:colors = is (g.colors > 0i64) : g.colors : p.colors;
+    if (colors * 3i64 > src.len - palette) { colors = 0i64; }
+
+    int64:y = 0i64;
+    while (y < k.h) decreases (k.h - y) {
+        drop fill_bytes(row[0i64...row_bytes], 0u8);
+        int64:iy = y0 + y - g.y;
+        if ((iy >= 0i64) && (iy < g.h)) {
+            int64:from = (is (g.interlaced) : (raw laced_place(iy, g.h)) : iy) * g.w;
+            int64:x = 0i64;
+            while (x < k.w) decreases (k.w - x) {
+                int64:ix = x0 + x - g.x;
+                if ((ix >= 0i64) && (ix < g.w)) {
+                    if (from + ix < z.bytes_written) {
+                        int64:i = index[from + ix] => int64;
+                        if (i == g.clear) { }
+                        else if (i < colors) {
+                            int64:at = palette + i * 3i64;
+                            uint32:v = (src[at] => uint32) | ((src[at + 1i64] => uint32) << 8u32) | ((src[at + 2i64] => uint32) << 16u32);
+                            drop store_le32(row[0i64...row_bytes], x * 4i64, v | 4278190080u32);
+                        } else { k.warnings = k.warnings | WARN_BAD_INDEX; }
+                    }
+                }
+                x = x + 1i64;
+            }
+        }
+        drop sink_row8(k, y, row[0i64...row_bytes]);
+        y = y + 1i64;
+    }
+    drop refund(b, cells + LZW_BYTES + row_bytes);
+    pass ImgStatus.Ok;
+};
+
+// The first image on the canvas.
+pub func:gif_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
+    GifInfo:p = raw gif_parse(src);
+    if (p.status != ImgStatus.Ok) { pass p.status; }
+    if ((k.w != p.w) || (k.h != p.h)) { pass ImgStatus.ErrInvalidArgument; }
+    int64:loops = 0i64;
+    GifImage:g = raw next_image(src, p.first, @loops);
+    if (!g.there) { pass ImgStatus.ErrTruncatedData; }
+    pass (raw draw_image(src, p, g, 0i64, 0i64, k, b));
+};
+
+// The same for an animation that is open, without going through all its blocks for each frame. The canvas has a size already.
+pub func:gif_canvas = GifInfo(fixed uint8[]:src, int64:w, int64:h) never fails {
+    GifInfo:p = raw gif_error(ImgStatus.Ok);
+    p.w = w;
+    p.h = h;
+    if (src.len > 10i64) { if ((src[10i64] & 128u8) != 0u8) { p.colors = 2i64 << ((src[10i64] & 7u8) => int64); } }
+    p.palette = 13i64;
+    p.first = 13i64 + p.colors * 3i64;
+    pass p;
+};
+
+// --- Animation -------------------------------------------------------------
+
+// The next image from `pos` on. One that lies outside the canvas altogether is a single pixel that draws nothing.
+pub func:gif_frame = FrameHead(fixed uint8[]:src, GifInfo:p, int64:pos) never fails {
+    int64:loops = 0i64;
+    GifImage:g = raw next_image(src, pos, @loops);
+    if (!g.there) { pass (raw no_frame(ImgStatus.ErrTruncatedData)); }
+    FrameHead:f = raw no_frame(ImgStatus.Ok);
+    f.area = raw clip(g, p.w, p.h);
+    f.extra = pos;
+    f.disposal = is (g.disposal == 2i64) : Disposal.Clear : (is (g.disposal == 3i64) : Disposal.Restore : Disposal.Keep);
+    if (f.area.w == 0i64) { f.area.w = 1i64; f.area.h = 1i64; f.extra = -1i64; f.disposal = Disposal.Keep; }
+    f.blend = Blend.Over;                           // a transparent pixel leaves the canvas as it is, all others are opaque
+    f.delay_ms = g.delay * 10i64;
+    f.next = g.next;
+    f.is_last = false;
+    pass f;
+};
+
+pub func:gif_frame_decode = ImgStatus(fixed uint8[]:src, GifInfo:p, FrameHead:f, RowSink->:k, Budget->:b) never fails {
+    if (f.extra < 0i64) { pass ImgStatus.Ok; }
+    int64:loops = 0i64;
+    GifImage:g = raw next_image(src, f.extra, @loops);
+    if (!g.there) { pass ImgStatus.ErrTruncatedData; }
+    pass (raw draw_image(src, p, g, f.area.x, f.area.y, k, b));
+};

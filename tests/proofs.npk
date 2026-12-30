@@ -6,6 +6,7 @@ use "../src/session/row_sink.npk".*;
 use "../src/session/anim_canvas.npk".{Area, Blend, FrameHead, clear_area, copy_area, draw_area, inside, publish_area, union_of};
 use "../src/session/byte_cursor.npk".*;
 use "../src/codecs/bmp_ico_cur.npk".*;
+use "../src/codecs/gif.npk".*;
 use "../src/codecs/netpbm_tga.npk".*;
 use "../src/codecs/png_apng.npk".*;
 use "../src/codecs/qoi.npk".*;
@@ -132,11 +133,17 @@ pub func:png_parse_harness = int32() never fails {
     pass 0i32;
 };
 
+// An inflater whose stream says that its profile has 512 bytes. As with the 5 x 3 pixels elsewhere, NIKOS needs one size.
+pub func:profile_model = ZStep(Inflater->:f, fixed uint8[]:src, uint8[]:dst, bool:is_last) never fails {
+    if (dst.len >= 4i64) { dst[0i64] = 0u8; dst[1i64] = 0u8; dst[2i64] = 2u8; dst[3i64] = 0u8; }
+    pass ZStep{ status: ImgStatus.Ok, bytes_read: raw veil_int(0i64, 0i64, src.len), bytes_written: raw veil_int(512i64, 0i64, 512i64), done: true };
+};
+
 pub func:png_icc_harness = int32() never fails {
     buffer:src = raw any_file();
     int64:n = raw veil_int(ROOM, 0i64, ROOM);
     Budget:b = raw budget();
-    buffer:icc = raw png_icc(src[0i64...n], @b);
+    buffer:icc = raw inflate_profile(src[0i64...n], @b);
     if (icc.len < 0i64) { pass 1i32; }
     pass 0i32;
 };
@@ -241,6 +248,44 @@ pub func:icon_harness = int32() never fails {
     pass 0i32;
 };
 
+pub func:gif_parse_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    discard(raw gif_head(src[0i64...n]));
+    GifInfo:p = raw gif_canvas(src[0i64...n], raw veil_int(5i64, 1i64, 9999i64), raw veil_int(3i64, 1i64, 9999i64));
+    discard(raw gif_frame(src[0i64...n], p, raw veil_int(13i64, 0i64, 999i64)));
+    pass 0i32;
+};
+
+// The decoder for GIF's LZW, as inflate_model above.
+pub func:lzw_model = ZStep(fixed uint8[]:src, uint8[]:dst) never fails {
+    drop veil_bytes(dst);
+    ImgStatus:s = is ((raw veil_int(0i64, 0i64, 1i64)) == 0i64) : ImgStatus.Ok : ImgStatus.ErrCompressedSizeMismatch;
+    pass ZStep{ status: s, bytes_read: raw veil_int(0i64, 0i64, src.len), bytes_written: raw veil_int(0i64, 0i64, dst.len), done: false };
+};
+
+// An image of 7 x 6 pixels at any place, with any palette, on any part of the canvas.
+pub func:gif_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    GifInfo:p = raw gif_canvas(src[0i64...n], 5i64, 3i64);
+    GifImage:g = NO_IMAGE_HERE;
+    g.w = 7i64;
+    g.h = 6i64;
+    g.x = raw veil_int(1i64, 0i64, 999i64);
+    g.y = raw veil_int(1i64, 0i64, 999i64);
+    g.interlaced = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    g.palette = raw veil_int(20i64, 0i64, ROOM);
+    g.colors = raw veil_int(4i64, 0i64, 256i64);
+    g.data = raw veil_int(30i64, 0i64, ROOM);
+    g.data_end = raw veil_int(40i64, 0i64, ROOM);
+    g.clear = raw veil_int(2i64, 0i64, 256i64);
+    Budget:b = raw budget();
+    RowSink:k = raw plain_sink(5i64, 3i64);
+    discard(raw draw_image(src[0i64...n], p, g, raw veil_int(1i64, 0i64, 999i64), raw veil_int(1i64, 0i64, 999i64), @k, @b));
+    pass 0i32;
+};
+
 func:surface = ImageSurface(PixelFormat:f) pure never fails {
     pass ImageSurface{ id: NO_IMAGE, width: 5i32, height: 3i32, stride_bytes: (raw stride_of(5i64, f)) =>! int32, format: f, cicp: CICP_SRGB,
                        exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: 3i64 * (raw stride_of(5i64, f)) };
@@ -264,7 +309,8 @@ func:main = int32(cstring[]:argv) {
     int32:bad = (raw sink_turn_harness()) + (raw sink_turn_90_harness()) + (raw sink_wide_harness()) + (raw sink_reduce_harness()) + (raw netpbm_harness())
               + (raw tga_harness()) + (raw qoi_harness()) + (raw encode_harness()) + (raw bmp_harness()) + (raw png_parse_harness()) + (raw png_icc_harness())
               + (raw png_palette_harness()) + (raw png_grey_harness()) + (raw png_rgb_harness()) + (raw png_rgba_harness()) + (raw png_wide_harness())
-              + (raw png_grey_alpha_harness()) + (raw apng_harness()) + (raw canvas_harness()) + (raw canvas_wide_harness()) + (raw icon_harness());
+              + (raw png_grey_alpha_harness()) + (raw apng_harness()) + (raw canvas_harness()) + (raw canvas_wide_harness()) + (raw icon_harness()) + (raw gif_parse_harness())
+              + (raw gif_harness());
     exit bad;
 };
 

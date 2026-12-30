@@ -430,7 +430,13 @@ def prepare(source: Path, target: Path, entry: str, run: bool) -> None:
         out.append(HEAP)
         if not re.search(r"^declare [^@]*@llvm\.memset\.p0\.i64\(", text, re.M):
             out.append("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
-    target.write_text(state_guards(expose_sums("".join(out)), entry))
+    text = "".join(out)
+    # A call of a name that is spelled in another way than its definition would end the analysis there without a word.
+    known = set(re.findall(r'^(?:define|declare) [^@\n]*(@(?:"[^"]+"|[\w.$]+))\(', text, re.M))
+    lost = {m["name"] for m in CALL.finditer(text)} - known
+    if lost:
+        die(f"calls of functions that are not in the program: {sorted(lost)[:5]}")
+    target.write_text(state_guards(expose_sums(text), entry))
 
 
 KEEPS_MEMORY = re.compile(r"@(?:llvm\.(?:[us](?:add|sub|mul)\.with\.overflow|[us](?:min|max)|fsh[lr]|ct[lt]z|ctpop|sideeffect)\.?|nikos\.unknown\.)")
@@ -647,8 +653,15 @@ def refresh(source: Path, target: Path) -> None:
     target.write_text(re.sub(r"^define .*?^}$", lambda m: state_constants(store_back(m[0]), types), text, flags=re.M | re.S))
 
 
+def field_of_constant(m: re.Match) -> str:
+    kind, value = m[2].split(", ")[int(m[3])].split()
+    return f"{m[1]}add {kind} {value}, {'false' if kind == 'i1' else 0}"
+
+
 def name_values(source: Path, target: Path) -> None:
     text = re.sub(r"^ +#dbg_value\(i1 .*\n", "", source.read_text(), flags=re.M)
+    # A field of a constant written in place. NIKOS crashes on it.
+    text = re.sub(r"^(  \S+ = )extractvalue \{ i\d+(?:, i\d+)* \} \{ (i\d+ [-\w]+(?:, i\d+ [-\w]+)*) \}, (\d+)(?=,|$)", field_of_constant, text, flags=re.M)
     # An insertvalue may start from poison: it fills an aggregate field by field.
     left = [line.strip() for line in text.splitlines()
             if re.match(r"  .*\b(undef|poison)\b", line) and "= insertvalue " not in line]

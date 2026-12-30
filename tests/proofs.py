@@ -13,8 +13,10 @@ from suite import Program
 
 # Functions of npkcompress, which it proves itself, and what stands for them here.
 INFLATE = "compress_port.inflate_step=proofs.inflate_model"
-MODELS = {name: (INFLATE,) for name in ("png_icc", "png_palette", "png_grey", "png_rgb", "png_rgba", "png_wide", "png_grey_alpha")}
+MODELS = {name: (INFLATE,) for name in ("png_palette", "png_grey", "png_rgb", "png_rgba", "png_wide", "png_grey_alpha")}
 MODELS["icon"] = ("png_apng.png_head=proofs.png_head_model", "png_apng.png_decode=proofs.png_decode_model")
+MODELS["gif"] = ("compress_port.lzw_all=proofs.lzw_model",)
+MODELS["png_icc"] = ("compress_port.inflate_step=proofs.profile_model",)
 
 source = Path(__file__).with_suffix(".npk")
 names = re.findall(r"pub func:(\w+)_harness", source.read_text())

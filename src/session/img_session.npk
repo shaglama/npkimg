@@ -55,7 +55,7 @@ pub struct:AnimState = {
     ImageId:image;              // the surface that the caller sees
     int64:w; int64:h;
     int64:cell;                 // bytes of a pixel of the canvas: 4, or 8 for 16 bits a sample
-    int64:frames;               // 0 when the file doesn't say
+    int64:frames;
     int64:head;                 // how much of the file has all that comes before the first image
     int64:start;                // where the first frame is
     int64:next;                 // and the next one

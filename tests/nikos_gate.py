@@ -14,6 +14,7 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -372,7 +373,21 @@ def run_prepared(program: Path, work: Path) -> None:
         assert result.returncode == 0, f"{program.stem}.{level} rewritten for NIKOS: exit code {result.returncode}, {result.stderr[:300]}"
 
 
+def check_rewrites() -> None:
+    """What LLVM leaves behind only now and then, so that no control can ask for it: NIKOS knows no `freeze`, and crashes on a field
+    of a constant."""
+    text = "  %a = freeze i64 %n\n  %b = extractvalue { i8, i32, i1 } { i8 -1, i32 7, i1 true }, 1, !dbg !7\n  %c = freeze ptr %p\n"
+    want = "  %a = add i64 %n, 0\n  %b = add i32 7, 0, !dbg !7\n  %c = getelementptr i8, ptr %p, i64 0\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        steps = [Path(tmp) / name for name in ("a.ll", "b.ll", "c.ll")]
+        steps[0].write_text(text)
+        for command, source, target in zip(("refresh", "name"), steps, steps[1:]):
+            subprocess.run([sys.executable, "-B", "-I", ROOT / "scripts/nikos_gate.py", command, source, target], check=True)
+        assert steps[2].read_text() == want, steps[2].read_text()
+
+
 def main() -> None:
+    check_rewrites()
     programs = {name: PROGRAM.format(inside=c[0], after=c[1], step=c[2]) for name, c in CONTROLS.items()}
     one = '{"control": {"domains": ["interval"], "unproven": {"npk.control.nikos_proof_harness": %d}}}'
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(4) as pool:

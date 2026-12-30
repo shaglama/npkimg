@@ -170,7 +170,7 @@ pub struct:AnimInfo = {
     ImageId:canvas;                 // anim_next_frame draws here
     int32:width;
     int32:height;
-    int64:frame_count;              // 0 where the file doesn't say, as in every GIF
+    int64:frame_count;
     int64:loop_count;               // 0 = forever
 };
 
