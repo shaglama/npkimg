@@ -313,8 +313,8 @@ func:listed_height = int64(fixed uint8[]:src, int64:i) never fails {
     pass (is (v == 0i64) : 256i64 : v);
 };
 
-// Entry i. Its own header knows its size better than the directory, which has only a byte for it. Without that header, as in the
-// first bytes of a file, the directory has to do.
+// Entry i. Its own header knows its size better than the directory, which has only a byte for it. Where the file ends before
+// that header does, the directory has to do.
 func:icon_entry = IconEntry(fixed uint8[]:src, int64:i, bool:cursor) never fails {
     Cursor:c = raw cursor_at(DIR_HEAD + i * DIR_ENTRY);
     IconEntry:e = raw entry_error(ImgStatus.Ok);
@@ -331,6 +331,7 @@ func:icon_entry = IconEntry(fixed uint8[]:src, int64:i, bool:cursor) never fails
     if (e.h == 0i64) { e.h = 256i64; }
     if ((e.at < DIR_HEAD) || (e.len < 12i64)) { pass (raw entry_error(ImgStatus.ErrInvalidHeader)); }
     if (e.at >= src.len) { pass e; }
+    IconEntry:listed = e;
     int64:stop = is (e.len > src.len - e.at) : src.len : (e.at + e.len);
     if (raw starts_with(src[e.at...stop], 1i64, "PNG")) {
         ImageHead:p = raw png_head(src[e.at...stop]);
@@ -346,7 +347,10 @@ func:icon_entry = IconEntry(fixed uint8[]:src, int64:i, bool:cursor) never fails
         e.h = d.h;
         e.bits = d.bits;
     }
-    if ((e.status == ImgStatus.ErrTruncatedHeader) && (stop == src.len)) { e.status = ImgStatus.ErrTruncatedData; }
+    if (e.status == ImgStatus.ErrTruncatedHeader) {
+        if (e.len > src.len - e.at) { pass listed; }
+        e.status = ImgStatus.ErrInvalidHeader;
+    }
     pass e;
 };
 

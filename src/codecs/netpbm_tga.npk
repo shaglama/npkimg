@@ -74,7 +74,13 @@ func:pam_head = PnmHead(fixed uint8[]:src) never fails {
         else if (raw word_is(src, c.pos, "MAXVAL")) { c.pos = c.pos + 6i64; p.maxval = raw next_number(@c, src, 11i64); }
         else if (raw word_is(src, c.pos, "TUPLTYPE")) {         // the depth says enough
             while (c.pos < src.len) decreases (src.len - c.pos) { if (src[c.pos] == 10u8) { break; } c.pos = c.pos + 1i64; }
-        } else if (c.pos < src.len) { pass (raw pnm_error(ImgStatus.ErrInvalidHeader)); }
+        } else if (c.pos < src.len) {
+            // No word of PAM, or the beginning of one where the file ends
+            while (c.pos < src.len) decreases (src.len - c.pos) {
+                if (raw is_space(src[c.pos])) { pass (raw pnm_error(ImgStatus.ErrInvalidHeader)); }
+                c.pos = c.pos + 1i64;
+            }
+        }
         if (c.pos <= begin) { pass (raw pnm_error(ImgStatus.ErrInvalidHeader)); }
     }
     pass (raw pnm_error(ImgStatus.ErrTruncatedHeader));

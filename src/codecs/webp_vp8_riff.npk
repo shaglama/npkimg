@@ -134,6 +134,7 @@ pub func:webp_parse = WebpInfo(fixed uint8[]:file) never fails {
     if (p.image.kind != 0i64) {
         // The canvas of a still is its image.
         Coded:own = raw coded_size(src, p.image);
+        if ((own.status == ImgStatus.ErrTruncatedHeader) && (p.image.at + p.image.len >= src.len)) { pass p; }     // cut there, but the size is known
         if (own.status != ImgStatus.Ok) { pass (raw webp_error(own.status)); }
         if ((own.w != p.w) || (own.h != p.h)) { pass (raw webp_error(ImgStatus.ErrInvalidDimensions)); }
         p.has_alpha = p.has_alpha || own.has_alpha;
