@@ -1,0 +1,179 @@
+mod:anim_canvas;
+
+// What animated PNG, GIF and WebP have in common: a canvas of straight RGBA, onto which one frame after the other is
+// drawn, and which is converted for the caller only where it has changed.
+pub use "./img_session.npk".*;
+use "./byte_cursor.npk".*;
+use "../color/premul_swizzle.npk".*;
+use "../color/cicp_ycbcr.npk".*;
+
+#[derive(Copy)]
+pub struct:Area = { int64:x; int64:y; int64:w; int64:h; };
+
+// What becomes of a frame's area before the next frame is drawn.
+#[derive(Copy)]
+pub enum:Disposal = { Keep; Clear; Restore; };
+
+#[derive(Copy)]
+pub enum:Blend = {
+    Replace;
+    Over;               // alpha compositing as the PNG specification has it
+    OverAsWebp;         // the same with the rounding of libwebp
+};
+
+// One frame as a codec finds it in the file.
+#[derive(Copy)]
+pub struct:FrameHead = {
+    ImgStatus:status;
+    Area:area;
+    Disposal:disposal;
+    Blend:blend;
+    int64:delay_ms;
+    int64:data;             // where its pixels are, and what else the codec has to know of them
+    int64:extra;
+    int64:next;             // where to look for the frame after it
+    bool:is_last;
+};
+
+pub func:no_frame = FrameHead(ImgStatus:s) pure never fails {
+    pass FrameHead{ status: s, area: Area{ x: 0i64, y: 0i64, w: 0i64, h: 0i64 }, disposal: Disposal.Keep, blend: Blend.Replace,
+                    delay_ms: 0i64, data: 0i64, extra: 0i64, next: 0i64, is_last: true };
+};
+
+pub func:inside = bool(Area:a, int64:w, int64:h) pure never fails {
+    pass ((a.x >= 0i64) && (a.y >= 0i64) && (a.w > 0i64) && (a.h > 0i64) && (a.w <= w) && (a.h <= h) && (a.x <= w - a.w) && (a.y <= h - a.h));
+};
+
+// The smallest area with both in it. An area without pixels adds nothing.
+pub func:union_of = Area(Area:a, Area:b) pure never fails {
+    if ((a.w == 0i64) || (a.h == 0i64)) { pass b; }
+    if ((b.w == 0i64) || (b.h == 0i64)) { pass a; }
+    int64:x = is (a.x < b.x) : a.x : b.x;
+    int64:y = is (a.y < b.y) : a.y : b.y;
+    int64:right = is (a.x + a.w > b.x + b.w) : (a.x + a.w) : (b.x + b.w);
+    int64:low = is (a.y + a.h > b.y + b.h) : (a.y + a.h) : (b.y + b.h);
+    pass Area{ x: x, y: y, w: right - x, h: low - y };
+};
+
+// `cell` is the bytes of a pixel: 4, or 8 for 16 bits a sample. The areas are inside the canvas, which is w pixels wide.
+pub func:clear_area = NIL(uint8[]:canvas, int64:w, int64:cell, Area:a) never fails {
+    int64:y = 0i64;
+    while (y < a.h) decreases (a.h - y) {
+        int64:at = ((a.y + y) * w + a.x) * cell;
+        drop fill_bytes(canvas[at...(at + a.w * cell)], 0u8);
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+// Copies an area of one canvas to the same place in another.
+pub func:copy_area = NIL(uint8[]:to, fixed uint8[]:from, int64:w, int64:cell, Area:a) never fails {
+    int64:y = 0i64;
+    while (y < a.h) decreases (a.h - y) {
+        int64:at = ((a.y + y) * w + a.x) * cell;
+        drop copy_bytes(to, at, from, at, a.w * cell);
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+// Straight alpha over straight alpha, each result rounded. `top` is 255 or 65535.
+func:over_sample = uint64(uint64:f, uint64:b, uint64:u, uint64:v) pure never fails {
+    uint64:sum = u +% v;
+    if (sum == 0u64) { pass 0u64; }
+    pass ((f *% u +% b *% v +% (sum >> 1u64)) / sum);
+};
+
+func:over_8 = uint32(uint32:f, uint32:b) pure never fails {
+    uint64:fa = (f >> 24u32) => uint64;
+    if (fa == 0u64) { pass b; }
+    if (fa == 255u64) { pass f; }
+    uint64:u = fa *% 255u64;
+    uint64:v = (255u64 -% fa) *% ((b >> 24u32) => uint64);
+    uint64:r = raw over_sample((f & 255u32) => uint64, (b & 255u32) => uint64, u, v);
+    uint64:g = raw over_sample(((f >> 8u32) & 255u32) => uint64, ((b >> 8u32) & 255u32) => uint64, u, v);
+    uint64:bl = raw over_sample(((f >> 16u32) & 255u32) => uint64, ((b >> 16u32) & 255u32) => uint64, u, v);
+    uint64:a = (u +% v +% 127u64) / 255u64;
+    pass ((r | (g << 8u64) | (bl << 16u64) | (a << 24u64)) =>! uint32);
+};
+
+// BlendPixelNonPremult of libwebp's src/demux/anim_decode.c.
+func:over_webp = uint32(uint32:f, uint32:b) pure never fails {
+    uint32:fa = f >> 24u32;
+    if (fa == 0u32) { pass b; }
+    uint32:ba = ((b >> 24u32) *% (256u32 -% fa)) >> 8u32;
+    uint32:a = fa +% ba;
+    if (a == 0u32) { pass 0u32; }
+    uint32:scale = 16777216u32 / a;
+    uint32:r = (((f & 255u32) *% fa +% (b & 255u32) *% ba) *% scale) >> 24u32;
+    uint32:g = ((((f >> 8u32) & 255u32) *% fa +% ((b >> 8u32) & 255u32) *% ba) *% scale) >> 24u32;
+    uint32:bl = ((((f >> 16u32) & 255u32) *% fa +% ((b >> 16u32) & 255u32) *% ba) *% scale) >> 24u32;
+    pass (r | (g << 8u32) | (bl << 16u32) | (a << 24u32));
+};
+
+func:blend_16 = NIL(uint8[]:canvas, int64:to, fixed uint8[]:frame, int64:from) never fails {
+    uint64:fa = (raw load_u16(frame, from + 6i64)) => uint64;
+    if (fa == 0u64) { pass NIL; }
+    uint64:u = fa *% 65535u64;
+    uint64:v = (65535u64 -% fa) *% ((raw load_u16(canvas, to + 6i64)) => uint64);
+    int64:i = 0i64;
+    while (i < 6i64) decreases (6i64 - i) {
+        uint64:c = raw over_sample((raw load_u16(frame, from + i)) => uint64, (raw load_u16(canvas, to + i)) => uint64, u, v);
+        drop store_u16(canvas, to + i, c =>! uint32);
+        i = i + 2i64;
+    }
+    drop store_u16(canvas, to + 6i64, ((u +% v +% 32767u64) / 65535u64) =>! uint32);
+    pass NIL;
+};
+
+// Draws a frame, whose rows are `stride` bytes apart, onto its area.
+pub func:draw_area = NIL(uint8[]:canvas, int64:w, int64:cell, Area:a, fixed uint8[]:frame, int64:stride, Blend:blend) never fails {
+    int64:y = 0i64;
+    while (y < a.h) decreases (a.h - y) {
+        int64:to = ((a.y + y) * w + a.x) * cell;
+        int64:from = y * stride;
+        if (blend == Blend.Replace) { drop copy_bytes(canvas, to, frame, from, a.w * cell); }
+        else {
+            int64:x = 0i64;
+            while (x < a.w) decreases (a.w - x) {
+                int64:at = to + x * cell;
+                if (cell == 8i64) { drop blend_16(canvas, at, frame, from + x * 8i64); }
+                else {
+                    uint32:f = raw load_le32(frame, from + x * 4i64);
+                    uint32:b = raw load_le32(canvas, at);
+                    drop store_le32(canvas, at, is (blend == Blend.Over) : (raw over_8(f, b)) : (raw over_webp(f, b)));
+                }
+                x = x + 1i64;
+            }
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+// Converts an area of the canvas for the caller's surface. `row` has room for w pixels of 8 bytes and another w of 4.
+pub func:publish_area = NIL(uint8[]:out, int64:stride, PixelFormat:f, fixed uint8[]:canvas, int64:w, int64:cell, Area:a, ColorMove:color,
+                            uint8[]:row, uint8[]:narrow) never fails {
+    int64:bpp = raw bytes_per_pixel(f);
+    int64:n = a.w;
+    int64:y = 0i64;
+    while (y < a.h) decreases (a.h - y) {
+        int64:from = ((a.y + y) * w + a.x) * cell;
+        int64:to = (a.y + y) * stride + a.x * bpp;
+        drop copy_bytes(row, 0i64, canvas, from, n * cell);
+        if (cell == 8i64) {
+            if (color.plan == ColorPlan.Convert) { drop move_row16(row[0i64...(n * 8i64)], n, color); }
+            if (f == PixelFormat.Rgba16Unorm)        { drop copy_bytes(out, to, row, 0i64, n * 8i64); }
+            else if (f == PixelFormat.RgbaQ16Linear) { drop row_linear_of_16(out[to...(to + n * 16i64)], row, n); }
+            else {
+                drop row_to_rgba8(narrow[0i64...(n * 4i64)], row, n, PixelFormat.Rgba16Unorm);
+                drop row_from_rgba8(out[to...(to + n * bpp)], narrow, n, f);
+            }
+        } else {
+            if (color.plan == ColorPlan.Convert) { drop move_row8(row[0i64...(n * 4i64)], n, color); }
+            drop row_from_rgba8(out[to...(to + n * bpp)], row, n, f);
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};

@@ -2,6 +2,7 @@ mod:png_apng;
 
 // PNG as the third edition of the specification has it (W3C, 24 June 2025), with its animations.
 use "../session/row_sink.npk".*;
+use "../session/anim_canvas.npk".{Area, Blend, Disposal, FrameHead, inside, no_frame};
 use "../session/byte_cursor.npk".*;
 use "../contracts/compress_port.npk".*;
 use "../color/premul_swizzle.npk".*;
@@ -590,6 +591,108 @@ pub func:png_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) neve
     if ((k.w != p.w) || (k.h != p.h)) { pass ImgStatus.ErrInvalidArgument; }
     Feed:f = raw feed_from(IDAT, p.data, 0i64);
     pass (raw decode_image(src, p, @f, k, b));
+};
+
+// --- Animation -------------------------------------------------------------
+
+// What png_scan finds. `frames` is 0 for a file without a usable animation.
+#[derive(Copy)]
+pub struct:PngAnimation = {
+    ImgStatus:status;
+    int64:frames;
+    int64:start;                // the first fcTL
+    bool:restores;              // a frame has to be undone, which takes a copy of the canvas
+};
+
+// The next fcTL at or after `pos`, in a file that png_parse has seen. `extra` is the number that the next chunk has.
+pub func:png_frame = FrameHead(fixed uint8[]:src, PngInfo:p, int64:pos) never fails {
+    int64:at = pos;
+    while (at < src.len) decreases (src.len - at) {
+        Chunk:k = raw chunk_at(src, at);
+        if ((!k.whole) || (k.kind == IEND)) { break; }
+        int64:after = k.at + k.len + 4i64;
+        if (k.kind == FCTL) {
+            Cursor:c = raw cursor_at(k.at);
+            FrameHead:f = raw no_frame(ImgStatus.Ok);
+            int64:number = raw be32(@c, src);
+            f.area.w = raw be32(@c, src);
+            f.area.h = raw be32(@c, src);
+            f.area.x = raw be32(@c, src);
+            f.area.y = raw be32(@c, src);
+            int64:part = raw be16(@c, src);
+            int64:whole = raw be16(@c, src);
+            int64:disposal = raw u8(@c, src);
+            int64:blend = raw u8(@c, src);
+            if ((k.len != 26i64) || (disposal > 2i64) || (blend > 1i64) || (!(raw chunk_sum_ok(src, k)))) { pass (raw no_frame(ImgStatus.ErrCorruptData)); }
+            if (!(raw inside(f.area, p.w, p.h))) { pass (raw no_frame(ImgStatus.ErrFrameOutsideCanvas)); }
+            f.disposal = is (disposal == 0i64) : Disposal.Keep : (is (disposal == 1i64) : Disposal.Clear : Disposal.Restore);
+            f.blend = is (blend == 1i64) : Blend.Over : Blend.Replace;
+            if (whole == 0i64) { whole = 100i64; }
+            f.delay_ms = (part * 1000i64 + (whole >> 1i64)) / whole;
+            f.data = after;
+            f.extra = number + 1i64;
+            f.next = after;
+            f.is_last = false;                              // acTL has their number
+            pass f;
+        }
+        at = after;
+    }
+    pass (raw no_frame(ImgStatus.ErrTruncatedData));
+};
+
+// Goes through the whole animation before anything is drawn. The numbers of fcTL and fdAT have to run from 0 without a gap, every
+// frame needs data, and there have to be as many as acTL says. Otherwise the file is shown as a still image, as the specification
+// asks. A frame outside the canvas makes the file invalid.
+pub func:png_scan = PngAnimation(fixed uint8[]:src, PngInfo:p) never fails {
+    PngAnimation:none = PngAnimation{ status: ImgStatus.Ok, frames: 0i64, start: 0i64, restores: false };
+    if (p.frames == 0i64) { pass none; }
+    PngAnimation:out = none;
+    int64:at = FIRST_CHUNK;
+    int64:sequence = 0i64;
+    bool:has_data = true;                       // of the frame at hand
+    while (at < src.len) decreases (src.len - at) {
+        Chunk:k = raw chunk_at(src, at);
+        if (!k.whole) { pass none; }
+        if (k.kind == IEND) { break; }
+        if ((k.kind == FCTL) || (k.kind == FDAT)) {
+            Cursor:c = raw cursor_at(k.at);
+            if (((raw be32(@c, src)) != sequence) || c.short) { pass none; }
+            sequence = sequence + 1i64;
+        }
+        if (k.kind == FCTL) {
+            FrameHead:f = raw png_frame(src, p, at);
+            if (f.status == ImgStatus.ErrFrameOutsideCanvas) { out.status = f.status; pass out; }
+            if ((f.status != ImgStatus.Ok) || (!has_data)) { pass none; }
+            has_data = false;
+            if (out.frames == 0i64) { out.start = at; }
+            if ((out.frames > 0i64) && (f.disposal == Disposal.Restore)) { out.restores = true; }
+            // The still image as the first frame has the size of the canvas.
+            if ((at < p.data) && ((f.area.w != p.w) || (f.area.h != p.h))) { pass none; }
+            out.frames = out.frames + 1i64;
+        } else if ((k.kind == FDAT) || (k.kind == IDAT)) {
+            if ((k.kind == FDAT) && ((out.frames == 0i64) || (at < p.data))) { pass none; }
+            if (out.frames > 0i64) { has_data = true; }
+        }
+        at = k.at + k.len + 4i64;
+    }
+    if ((!has_data) || (out.frames != p.frames)) { pass none; }
+    pass out;
+};
+
+// The pixels of a frame, for a sink of its size.
+pub func:png_frame_decode = ImgStatus(fixed uint8[]:src, PngInfo:p, FrameHead:f, RowSink->:k, Budget->:b) never fails {
+    bool:still = f.data <= p.data;
+    Feed:d = raw feed_from(is (still) : IDAT : FDAT, is (still) : p.data : f.data, f.extra);
+    if (!still) {                               // other chunks may stand between fcTL and its data
+        int64:at = f.data;
+        while (at < src.len) decreases (src.len - at) {
+            Chunk:c = raw chunk_at(src, at);
+            if ((c.kind == FDAT) || (!c.whole)) { break; }
+            at = c.at + c.len + 4i64;
+        }
+        d.next = at;
+    }
+    pass (raw decode_image(src, p, @d, k, b));
 };
 
 // --- Encoding --------------------------------------------------------------

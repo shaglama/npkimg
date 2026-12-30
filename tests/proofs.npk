@@ -3,6 +3,7 @@ mod:proofs;
 // What NIKOS proves of the codecs: no access outside of a buffer, no null pointer and no division by zero, for a file of
 // any bytes and any length up to ROOM. tests/proofs.py runs it on every function here whose name ends in _harness.
 use "../src/session/row_sink.npk".*;
+use "../src/session/anim_canvas.npk".{Area, Blend, FrameHead, clear_area, copy_area, draw_area, inside, publish_area, union_of};
 use "../src/session/byte_cursor.npk".*;
 use "../src/codecs/bmp_ico_cur.npk".*;
 use "../src/codecs/netpbm_tga.npk".*;
@@ -169,6 +170,55 @@ pub func:png_rgba_harness    = int32() never fails { drop png_pixels(6i64, 8i64,
 pub func:png_wide_harness    = int32() never fails { drop png_pixels(2i64, 16i64, 48i64, true); pass 0i32; };
 pub func:png_grey_alpha_harness = int32() never fails { drop png_pixels(4i64, 16i64, 32i64, false); pass 0i32; };
 
+// The chunks of an animation, whatever they are.
+pub func:apng_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    PngInfo:p = raw png_error(ImgStatus.Ok);
+    p.w = raw veil_int(9i64, 1i64, 9999i64);
+    p.h = raw veil_int(9i64, 1i64, 9999i64);
+    p.data = raw veil_int(9i64, 0i64, ROOM);
+    p.frames = raw veil_int(9i64, 0i64, 9999i64);
+    discard(raw png_scan(src[0i64...n], p));
+    discard(raw png_frame(src[0i64...n], p, raw veil_int(8i64, 8i64, ROOM)));
+    pass 0i32;
+};
+
+// Frames of any size at any place in a canvas of 6 x 5 pixels, as anim_next_frame lets them through.
+func:frame_with = NIL(int64:cell, Blend:blend, PixelFormat:f) never fails {
+    buffer:canvas = buffer_new(6i64 * 5i64 * 8i64);
+    buffer:saved = buffer_new(6i64 * 5i64 * 8i64);
+    buffer:frame = buffer_new(6i64 * 5i64 * 8i64);
+    buffer:out = buffer_new(96i64 * 5i64);
+    buffer:row = buffer_new(48i64);
+    buffer:narrow = buffer_new(24i64);
+    drop veil_bytes(frame[0i64...240i64]);
+    drop veil_bytes(canvas[0i64...240i64]);
+    Area:a = Area{ x: raw veil_int(1i64, -9i64, 99i64), y: raw veil_int(1i64, -9i64, 99i64), w: raw veil_int(2i64, -9i64, 99i64), h: raw veil_int(2i64, -9i64, 99i64) };
+    if (raw inside(a, 6i64, 5i64)) {
+        drop copy_area(saved[0i64...240i64], canvas[0i64...240i64], 6i64, cell, a);
+        drop draw_area(canvas[0i64...240i64], 6i64, cell, a, frame[0i64...240i64], raw veil_int(16i64, 0i64, 48i64), blend);
+        drop publish_area(out[0i64...480i64], raw stride_of(6i64, f), f, canvas[0i64...240i64], 6i64, cell, raw union_of(a, a),
+                          raw color_move(CicpTag{ color_primaries: 9u8, transfer_characteristics: 13u8, matrix_coefficients: 0u8, video_full_range_flag: 1u8 }),
+                          row[0i64...48i64], narrow[0i64...24i64]);
+        drop clear_area(canvas[0i64...240i64], 6i64, cell, a);
+    }
+    pass NIL;
+};
+
+pub func:canvas_harness = int32() never fails {
+    drop frame_with(4i64, Blend.Over, PixelFormat.Bgra8Premul);
+    drop frame_with(4i64, Blend.OverAsWebp, PixelFormat.Rgb8Srgb);
+    pass 0i32;
+};
+
+pub func:canvas_wide_harness = int32() never fails {
+    drop frame_with(8i64, Blend.Over, PixelFormat.Rgba16Unorm);
+    drop frame_with(8i64, Blend.Replace, PixelFormat.RgbaQ16Linear);
+    drop frame_with(8i64, Blend.Over, PixelFormat.Rgba8Srgb);
+    pass 0i32;
+};
+
 func:surface = ImageSurface(PixelFormat:f) pure never fails {
     pass ImageSurface{ id: NO_IMAGE, width: 5i32, height: 3i32, stride_bytes: (raw stride_of(5i64, f)) =>! int32, format: f, cicp: CICP_SRGB,
                        exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: 3i64 * (raw stride_of(5i64, f)) };
@@ -192,7 +242,7 @@ func:main = int32(cstring[]:argv) {
     int32:bad = (raw sink_turn_harness()) + (raw sink_turn_90_harness()) + (raw sink_wide_harness()) + (raw sink_reduce_harness()) + (raw netpbm_harness())
               + (raw tga_harness()) + (raw qoi_harness()) + (raw encode_harness()) + (raw bmp_harness()) + (raw png_parse_harness()) + (raw png_icc_harness())
               + (raw png_palette_harness()) + (raw png_grey_harness()) + (raw png_rgb_harness()) + (raw png_rgba_harness()) + (raw png_wide_harness())
-              + (raw png_grey_alpha_harness());
+              + (raw png_grey_alpha_harness()) + (raw apng_harness()) + (raw canvas_harness()) + (raw canvas_wide_harness());
     exit bad;
 };
 

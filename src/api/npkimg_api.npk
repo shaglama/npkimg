@@ -2,7 +2,13 @@ mod:npkimg_api;
 
 // The file other repositories import. Images live in an ImgSession and are named by handles. Nothing here traps on the
 // bytes of a file: what is wrong with them is the status of the result.
-pub use "../session/img_session.npk".*;
+pub use "../session/img_session.npk".{
+    ImgSession, session_new, image_surface, image_pixels, image_icc, image_release, anim_close};
+pub use "../contracts/pixel_types.npk".*;
+pub use "../codecs/probe.npk".{probe_image, sniff_format};
+use "../session/img_session.npk".*;
+use "../session/anim_canvas.npk".*;
+use "../codecs/probe.npk".{codec_head};
 use "../session/byte_cursor.npk".*;
 use "../session/row_sink.npk".*;
 use "../color/premul_swizzle.npk".*;
@@ -10,17 +16,6 @@ use "../codecs/bmp_ico_cur.npk".*;
 use "../codecs/netpbm_tga.npk".*;
 use "../codecs/png_apng.npk".*;
 use "../codecs/qoi.npk".*;
-
-func:codec_head = ImageHead(ImgFormat:f, fixed uint8[]:src) never fails {
-    pick (f) {
-        (ImgFormat.Netpbm) { pass (raw netpbm_head(src)); },
-        (ImgFormat.Tga)    { pass (raw tga_head(src)); },
-        (ImgFormat.Qoi)    { pass (raw qoi_head(src)); },
-        (ImgFormat.Bmp)    { pass (raw bmp_head(src)); },
-        (ImgFormat.Png)    { pass (raw png_head(src)); },
-        (*)                { pass (raw bad_head(ImgStatus.ErrUnsupportedFormat, f)); }
-    }
-};
 
 func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
     pick (f) {
@@ -79,6 +74,168 @@ pub func:decode_as = DecodeResult(ImgSession->:s, ImgFormat:f, fixed uint8[]:byt
     ImageId:id = raw session_add(s, info, move(k.out), move(icc));
     if (id.i == NO_IMAGE.i) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
     pass DecodeResult{ status: ImgStatus.Ok, image: id, warnings: warnings };
+};
+
+// Decodes a file of any format but TGA, which can't be recognized. Of an animation this is the image that stands for it, mostly its
+// first frame.
+pub func:decode_auto = DecodeResult(ImgSession->:s, fixed uint8[]:bytes, ImageLimits:lim, DecodeOptions:opt) never fails {
+    ImgFormat:f = raw sniff_format(bytes);
+    if (f == ImgFormat.Unknown) { pass (raw refused(is (bytes.len == 0i64) : ImgStatus.ErrTruncatedHeader : ImgStatus.ErrUnknownFormat)); }
+    pass (raw decode_as(s, f, bytes, lim, opt));
+};
+
+// --- Animations ------------------------------------------------------------
+
+func:no_animation = AnimInfo(ImgStatus:st) pure never fails {
+    pass AnimInfo{ status: st, anim: NO_ANIM, canvas: NO_IMAGE, width: 0i32, height: 0i32, frame_count: 0i64, loop_count: 0i64 };
+};
+
+// What the codecs know of an animation when it is opened. `cell` is 0 for a file with one image.
+#[derive(Copy)]
+struct:Motion = { ImgStatus:status; int64:cell; int64:frames; int64:loops; int64:head; int64:start; bool:restores; };
+
+func:codec_motion = Motion(ImgFormat:f, fixed uint8[]:src) never fails {
+    Motion:still = Motion{ status: ImgStatus.Ok, cell: 0i64, frames: 1i64, loops: 1i64, head: 0i64, start: 0i64, restores: false };
+    if (f == ImgFormat.Png) {
+        PngInfo:p = raw png_parse(src);
+        if (p.status != ImgStatus.Ok) { still.status = p.status; pass still; }
+        PngAnimation:a = raw png_scan(src, p);
+        if ((a.status != ImgStatus.Ok) || (a.frames == 0i64)) { still.status = a.status; pass still; }
+        pass Motion{ status: ImgStatus.Ok, cell: is (p.depth == 16i64) : 8i64 : 4i64, frames: a.frames, loops: p.plays, head: p.data + 8i64,
+                     start: a.start, restores: a.restores };
+    }
+    pass still;
+};
+
+// The frame at `pos`, and its pixels.
+func:codec_frame = FrameHead(AnimState:a, fixed uint8[]:src, int64:pos) never fails {
+    if (a.format == ImgFormat.Png) { pass (raw png_frame(src, raw png_parse(src[0i64...a.head]), pos)); }
+    pass (raw no_frame(ImgStatus.ErrUnsupportedFormat));
+};
+
+func:codec_frame_decode = ImgStatus(AnimState:a, fixed uint8[]:src, FrameHead:f, RowSink->:k, Budget->:b) never fails {
+    if (a.format == ImgFormat.Png) { pass (raw png_frame_decode(src, raw png_parse(src[0i64...a.head]), f, k, b)); }
+    pass ImgStatus.ErrUnsupportedFormat;
+};
+
+// Opens an animated PNG, GIF or WebP. Nothing is drawn yet: `canvas` is transparent until the first anim_next_frame. A file with one
+// image is an animation of one frame.
+pub func:anim_open = AnimInfo(ImgSession->:s, fixed uint8[]:bytes, ImageLimits:lim, PixelFormat:out_format) never fails {
+    ImgFormat:f = raw sniff_format(bytes);
+    if (f == ImgFormat.Unknown) { pass (raw no_animation(ImgStatus.ErrUnknownFormat)); }
+    ImageHead:head = raw codec_head(f, bytes);
+    if (head.info.status != ImgStatus.Ok) { pass (raw no_animation(head.info.status)); }
+    int64:w = head.info.width => int64;
+    int64:h = head.info.height => int64;
+    ImgStatus:fits = raw check_dims(w, h, lim);
+    if (fits != ImgStatus.Ok) { pass (raw no_animation(fits)); }
+    Motion:m = raw codec_motion(f, bytes);
+    if (m.status != ImgStatus.Ok) { pass (raw no_animation(m.status)); }
+    if (m.frames > lim.max_anim_frames) { pass (raw no_animation(ImgStatus.ErrTooManyFrames)); }
+
+    AnimState:a = AnimState{ format: f, lim: lim, out_format: out_format, image: NO_IMAGE, w: w, h: h, cell: m.cell, frames: m.frames, head: m.head,
+                             start: m.start, next: m.start, index: 0i64, over: false, old_x: 0i64, old_y: 0i64, old_w: 0i64, old_h: 0i64, old_fate: 0i64 };
+    AnimId:id = NO_ANIM;
+    if (m.cell == 0i64) {
+        DecodeResult:r = raw decode_as(s, f, bytes, lim, DecodeOptions{ out_format: out_format, apply_orientation: false, reduce_log2: 0i32, icon_target_px: 0i32 });
+        if (r.status != ImgStatus.Ok) { pass (raw no_animation(r.status)); }
+        a.image = r.image;
+        a.format = ImgFormat.Unknown;
+        id = raw session_add_anim(s, a, buffer_new(0i64), buffer_new(0i64));
+    } else {
+        int64:stride = raw stride_of(w, out_format);
+        int64:canvas = w * h * m.cell;
+        int64:saved = is (m.restores) : canvas : 0i64;
+        Budget:b = raw session_budget(s, lim);
+        if (!((raw charge(@b, stride * h)) && (raw charge(@b, canvas)) && (raw charge(@b, saved)))) { pass (raw no_animation(ImgStatus.ErrQuotaExceeded)); }
+        ImageSurface:info = ImageSurface{ id: NO_IMAGE, width: w =>! int32, height: h =>! int32, stride_bytes: stride =>! int32, format: out_format,
+                                          cicp: CICP_SRGB, exif_orientation: 1u8, color_flags: head.color_flags & COLOR_NOT_CONVERTED,
+                                          hotspot_x: 0i16, hotspot_y: 0i16, byte_len: stride * h };
+        a.image = raw session_add(s, info, buffer_new(stride * h), buffer_new(0i64));
+        id = raw session_add_anim(s, a, buffer_new(canvas), buffer_new(saved));
+    }
+    if (id.i == NO_ANIM.i) { drop image_release(s, a.image); pass (raw no_animation(ImgStatus.ErrQuotaExceeded)); }
+    pass AnimInfo{ status: ImgStatus.Ok, anim: id, canvas: a.image, width: w =>! int32, height: h =>! int32, frame_count: m.frames, loop_count: m.loops };
+};
+
+func:no_step = AnimFrame(ImgStatus:st) pure never fails { pass AnimFrame{ status: st, delay_ms: 0i64, is_last: true }; };
+
+// Draws the next frame onto the canvas image. `bytes` has to be the file that was opened. After the last frame, call anim_rewind to
+// begin again. The memory held does not grow with the number of frames.
+pub func:anim_next_frame = AnimFrame(ImgSession->:s, AnimId:id, fixed uint8[]:bytes) never fails {
+    int64:i = raw anim_slot(s, id);
+    if (i < 0i64) { pass (raw no_step(ImgStatus.ErrInvalidArgument)); }
+    AnimState:a = raw anim_state(s, i);
+    int64:slot = raw image_slot(s, a.image);
+    if (a.over || (slot == 0i64)) { pass (raw no_step(ImgStatus.ErrInvalidArgument)); }
+    if (a.format == ImgFormat.Unknown) {
+        a.over = true;
+        drop anim_store(s, i, a);
+        pass AnimFrame{ status: ImgStatus.Ok, delay_ms: 0i64, is_last: true };
+    }
+    if (a.index >= a.lim.max_anim_frames) { pass (raw no_step(ImgStatus.ErrTooManyFrames)); }
+    if (a.head > bytes.len) { pass (raw no_step(ImgStatus.ErrInvalidArgument)); }
+    FrameHead:f = raw codec_frame(a, bytes, a.next);
+    if ((f.status == ImgStatus.Ok) && (!(raw inside(f.area, a.w, a.h)))) { f.status = ImgStatus.ErrFrameOutsideCanvas; }
+    if (f.status != ImgStatus.Ok) { pass (raw no_step(f.status)); }
+
+    // The pixels first: when they are damaged, the canvas stays as it was.
+    ColorMove:keep = raw color_move(CICP_SRGB);
+    PixelFormat:kind = is (a.cell == 8i64) : PixelFormat.Rgba16Unorm : PixelFormat.Rgba8Srgb;
+    Budget:b = raw session_budget(s, a.lim);
+    int64:cost = raw sink_cost(f.area.w, f.area.h, kind, 0i64, 1i64);
+    if (!((raw charge(@b, cost)) && (raw charge(@b, a.w * 12i64)))) { pass (raw no_step(ImgStatus.ErrQuotaExceeded)); }
+    RowSink:k = raw sink_open(f.area.w, f.area.h, kind, 0i64, 1i64, keep);
+    ImgStatus:st = raw codec_frame_decode(a, bytes, f, @k, @b);
+    if (st != ImgStatus.Ok) { pass (raw no_step(st)); }
+
+    int64:n = s.canvas[i].len;
+    int64:m = s.saved[i].len;
+    Area:past = Area{ x: a.old_x, y: a.old_y, w: a.old_w, h: a.old_h };
+    if (a.old_fate == 1i64) { drop clear_area(s.canvas[i][0i64...n], a.w, a.cell, past); }
+    if ((a.old_fate == 2i64) && (m == n)) { drop copy_area(s.canvas[i][0i64...n], s.saved[i][0i64...m], a.w, a.cell, past); }
+    a.old_fate = 0i64;
+    if (f.disposal == Disposal.Clear) { a.old_fate = 1i64; }
+    if (f.disposal == Disposal.Restore) {
+        // Before the first frame there is nothing to go back to but an empty canvas.
+        a.old_fate = is ((a.index > 0i64) && (m == n)) : 2i64 : 1i64;
+        if (a.old_fate == 2i64) { drop copy_area(s.saved[i][0i64...m], s.canvas[i][0i64...n], a.w, a.cell, f.area); }
+    }
+    drop draw_area(s.canvas[i][0i64...n], a.w, a.cell, f.area, k.out[0i64...k.out.len], k.stride, f.blend);
+
+    Area:changed = is (a.index == 0i64) : Area{ x: 0i64, y: 0i64, w: a.w, h: a.h } : (raw union_of(past, f.area));
+    ColorMove:color = raw color_move((raw codec_head(a.format, bytes[0i64...a.head])).cicp);
+    buffer:row = buffer_new(a.w * 8i64);
+    buffer:narrow = buffer_new(a.w * 4i64);
+    int64:o = s.pixels[slot].len;
+    drop publish_area(s.pixels[slot][0i64...o], raw stride_of(a.w, a.out_format), a.out_format, s.canvas[i][0i64...n], a.w, a.cell, changed, color,
+                      row[0i64...(a.w * 8i64)], narrow[0i64...(a.w * 4i64)]);
+    a.old_x = f.area.x;
+    a.old_y = f.area.y;
+    a.old_w = f.area.w;
+    a.old_h = f.area.h;
+    a.index = a.index + 1i64;
+    a.next = f.next;
+    a.over = f.is_last || ((a.frames > 0i64) && (a.index >= a.frames));
+    drop anim_store(s, i, a);
+    pass AnimFrame{ status: ImgStatus.Ok, delay_ms: f.delay_ms, is_last: a.over };
+};
+
+// Back to before the first frame.
+pub func:anim_rewind = NIL(ImgSession->:s, AnimId:id) never fails {
+    int64:i = raw anim_slot(s, id);
+    if (i < 0i64) { pass NIL; }
+    AnimState:a = raw anim_state(s, i);
+    a.next = a.start;
+    a.index = 0i64;
+    a.over = false;
+    a.old_fate = 0i64;
+    a.old_w = 0i64;
+    a.old_h = 0i64;
+    int64:n = s.canvas[i].len;
+    drop fill_bytes(s.canvas[i][0i64...n], 0u8);
+    drop anim_store(s, i, a);
+    pass NIL;
 };
 
 // Copies pixels from outside into the session, in the same format or another. Rows are `stride_bytes` apart.

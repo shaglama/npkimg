@@ -56,6 +56,7 @@ step "WP-09 QOI (AT-IMG-07)" python3 -B tests/wp09_qoi.py
 step "WP-10 BMP (AT-IMG-08)" python3 -B tests/wp10_bmp.py
 step "WP-12 PNG filters and Adam7" python3 -B tests/wp12_png_filters.py
 step "WP-13 PNG, both ways (AT-IMG-09, AT-IMG-10)" python3 -B tests/wp13_png.py
+step "WP-14 animated PNG (AT-IMG-11)" python3 -B tests/wp14_apng.py
 step "row sink: orientation, reduction and formats" python3 -B tests/wp23_sink.py
 if (( has_nikos )); then
     step "proofs: every codec with a file of any bytes" python3 -B tests/proofs.py

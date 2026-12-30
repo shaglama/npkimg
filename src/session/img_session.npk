@@ -46,6 +46,28 @@ pub struct:ImageSlot = {
     int64:next_free;            // the slot that was released before this one, or 0
 };
 
+// Where an animation is. The facade changes it from frame to frame.
+#[derive(Copy)]
+pub struct:AnimState = {
+    ImgFormat:format;           // Unknown for a file with one image, of whatever format
+    ImageLimits:lim;
+    PixelFormat:out_format;
+    ImageId:image;              // the surface that the caller sees
+    int64:w; int64:h;
+    int64:cell;                 // bytes of a pixel of the canvas: 4, or 8 for 16 bits a sample
+    int64:frames;               // 0 when the file doesn't say
+    int64:head;                 // how much of the file has all that comes before the first image
+    int64:start;                // where the first frame is
+    int64:next;                 // and the next one
+    int64:index;                // its number
+    bool:over;                  // the last frame has been shown
+    int64:old_x; int64:old_y; int64:old_w; int64:old_h;     // the area of the frame before
+    int64:old_fate;             // what to do with it: 0 nothing, 1 clear it, 2 restore what was there
+};
+
+#[derive(Copy)]
+pub struct:AnimSlot = { int64:id; bool:live; AnimState:state; };
+
 pub struct:ImgSession = {
     sealed int64:held;          // bytes of all pixels and profiles
     sealed int64:first_free;    // or 0
@@ -53,6 +75,10 @@ pub struct:ImgSession = {
     sealed List<ImageSlot>:images;
     List<buffer>:pixels;
     List<buffer>:icc;
+    // The same for animations. The canvases are the codec's, in straight RGBA; `saved` is a copy for a frame that is to be undone.
+    sealed List<AnimSlot>:anims;
+    List<buffer>:canvas;
+    List<buffer>:saved;
 };
 
 fixed ImageSurface:NO_SURFACE = ImageSurface{
@@ -62,7 +88,8 @@ fixed ImageSurface:NO_SURFACE = ImageSurface{
 
 pub func:session_new = ImgSession() never fails {
     ImgSession:s = ImgSession{ held: 0i64, first_free: 0i64, images: raw list_init::<ImageSlot>(4i64),
-                               pixels: raw list_init::<buffer>(4i64), icc: raw list_init::<buffer>(4i64) };
+                               pixels: raw list_init::<buffer>(4i64), icc: raw list_init::<buffer>(4i64),
+                               anims: raw list_init::<AnimSlot>(1i64), canvas: raw list_init::<buffer>(1i64), saved: raw list_init::<buffer>(1i64) };
     drop list_push(@s.images, ImageSlot{ info: NO_SURFACE, live: false, next_free: 0i64 });
     drop list_push(@s.pixels, buffer_new(0i64));
     drop list_push(@s.icc, buffer_new(0i64));
@@ -71,7 +98,8 @@ pub func:session_new = ImgSession() never fails {
 
 pub func:session_budget = Budget(ImgSession->:s, ImageLimits:lim) never fails { pass (raw budget_new(s.held, lim)); };
 
-func:slot_of = int64(ImgSession->:s, ImageId:id) never fails {
+// The place of an image in the lists, or 0 for a handle that finds none.
+pub func:image_slot = int64(ImgSession->:s, ImageId:id) never fails {
     if (id.i <= 0i64) { pass 0i64; }
     int64:i = id.i % MAX_IMAGES;
     if (i >= s.images.count) { pass 0i64; }
@@ -103,7 +131,7 @@ pub func:session_add = ImageId(ImgSession->:s, ImageSurface:info, move buffer:pi
 
 // Gives the image's bytes back to the session's quota. A handle that finds nothing is ignored.
 pub func:image_release = NIL(ImgSession->:s, ImageId:id) never fails {
-    int64:i = raw slot_of(s, id);
+    int64:i = raw image_slot(s, id);
     if (i == 0i64) { pass NIL; }
     s.held = s.held - (s.pixels[i].len + s.icc[i].len);
     s.pixels[i] = buffer_new(0i64);
@@ -120,20 +148,80 @@ pub func:image_release = NIL(ImgSession->:s, ImageId:id) never fails {
 
 // Without an image it has no size, and its id is NO_IMAGE.
 pub func:image_surface = ImageSurface(ImgSession->:s, ImageId:id) never fails {
-    pass s.images[raw slot_of(s, id)].info;
+    pass s.images[raw image_slot(s, id)].info;
 };
 
 // The rows of an image, or an empty view. While a local holds it, nothing may change the session: finish with
 // the pixels before the next call that takes it.
 pub func:image_pixels = uint8[](ImgSession->:s, ImageId:id) never fails {
-    int64:i = raw slot_of(s, id);
+    int64:i = raw image_slot(s, id);
     int64:n = s.pixels[i].len;
     pass s.pixels[i][0i64...n];
 };
 
 // The ICC profile that the file had, or an empty view.
 pub func:image_icc = uint8[](ImgSession->:s, ImageId:id) never fails {
-    int64:i = raw slot_of(s, id);
+    int64:i = raw image_slot(s, id);
     int64:n = s.icc[i].len;
     pass s.icc[i][0i64...n];
+};
+
+// --- Animations ------------------------------------------------------------
+
+fixed int64:MAX_ANIMS = 65536i64;               // at a time
+
+// The place of an animation in the lists, or -1.
+pub func:anim_slot = int64(ImgSession->:s, AnimId:id) never fails {
+    if (id.i <= 0i64) { pass -1i64; }
+    int64:i = (id.i - 1i64) % MAX_ANIMS;
+    if (i >= s.anims.count) { pass -1i64; }
+    AnimSlot:slot = s.anims[i];
+    pass (is (slot.live && (slot.id == id.i)) : i : -1i64);
+};
+
+pub func:anim_state = AnimState(ImgSession->:s, int64:i) never fails { pass s.anims[i].state; };
+
+pub func:anim_store = NIL(ImgSession->:s, int64:i, AnimState:state) never fails {
+    AnimSlot:slot = s.anims[i];
+    slot.state = state;
+    s.anims[i] = slot;
+    pass NIL;
+};
+
+// Takes over the two canvases, which the caller has charged. NO_ANIM when there are too many.
+pub func:session_add_anim = AnimId(ImgSession->:s, AnimState:state, move buffer:canvas, move buffer:saved) never fails {
+    int64:bytes = canvas.len + saved.len;
+    int64:i = 0i64;
+    while (i < s.anims.count) decreases (s.anims.count - i) {
+        AnimSlot:slot = s.anims[i];
+        if ((!slot.live) && (slot.id <= LAST_ID)) { break; }
+        i = i + 1i64;
+    }
+    if (i >= MAX_ANIMS) { pass NO_ANIM; }
+    s.held = s.held + bytes;
+    if (i < s.anims.count) {
+        AnimSlot:slot = AnimSlot{ id: s.anims[i].id + MAX_ANIMS, live: true, state: state };
+        s.anims[i] = slot;
+        s.canvas[i] = move(canvas);
+        s.saved[i] = move(saved);
+        pass AnimId{ i: slot.id };
+    }
+    drop list_push(@s.anims, AnimSlot{ id: i + 1i64, live: true, state: state });
+    drop list_push(@s.canvas, move(canvas));
+    drop list_push(@s.saved, move(saved));
+    pass AnimId{ i: i + 1i64 };
+};
+
+// Also releases the image that the frames were drawn to.
+pub func:anim_close = NIL(ImgSession->:s, AnimId:id) never fails {
+    int64:i = raw anim_slot(s, id);
+    if (i < 0i64) { pass NIL; }
+    AnimSlot:slot = s.anims[i];
+    s.held = s.held - (s.canvas[i].len + s.saved[i].len);
+    s.canvas[i] = buffer_new(0i64);
+    s.saved[i] = buffer_new(0i64);
+    slot.live = false;
+    s.anims[i] = slot;
+    drop image_release(s, slot.state.image);
+    pass NIL;
 };

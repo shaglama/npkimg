@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import NamedTuple
 
-from suite import PIXELS, STATUS, Program
+from suite import FORMATS, PIXELS, STATUS, Program
 import numpy as np
 
 DEPTH = dict(zip(PIXELS, (1, 2, 3, 4, 4, 4, 4, 4, 4)))
@@ -43,6 +43,43 @@ def encode(name: str, pictures: list[np.ndarray], source: str = "Rgba8Srgb", opt
         assert STATUS[status] == "Ok", STATUS[status]
         files.append(data)
     return files
+
+
+class Frame(NamedTuple):
+    status: str
+    delay: int
+    last: bool
+    pixels: np.ndarray
+
+
+class Animation(NamedTuple):
+    status: str
+    width: int
+    height: int
+    count: int
+    loops: int
+    frames: list[Frame]
+
+
+def play(files: list[bytes], out: str = "Rgba8Srgb", quota: int = 0, rounds: int = 1, most: int = 0, both: bool = True) -> list[Animation]:
+    """Every frame of each file, from anim_open to anim_close, and with `rounds` more often."""
+    cases = [(PIXELS.index(out), quota, rounds, most, file) for file in files]
+    answers = iter(program.batch(["anim", "-"], cases, both, many=True))
+    found = []
+    for _ in files:
+        status, w, h, count, loops = next(answers)
+        a = Animation(STATUS[status], w, h, count, int.from_bytes(loops, "little"), [])
+        while a.status == "Ok" and sum(f.last for f in a.frames) < rounds and (not a.frames or a.frames[-1].status == "Ok"):
+            status, delay, last, _, px = next(answers)
+            shape = (h, w, DEPTH[out]) if STATUS[status] == "Ok" else (0, 0, DEPTH[out])
+            a.frames.append(Frame(STATUS[status], delay, bool(last), np.frombuffer(px, KIND.get(out, np.uint8)).reshape(shape)))
+        found.append(a)
+    return found
+
+
+def probe(files: list[bytes]) -> list[tuple]:
+    """Status, format, width, height, bits, channels, alpha, animated."""
+    return [(STATUS[status], FORMATS[f], w, h, *more[:2], bool(more[2]), bool(more[3])) for status, f, w, h, more in run(["probe", "-"], [(f,) for f in files], True)]
 
 
 def run(what: list[str], cases: list[tuple], both: bool) -> list[tuple]:

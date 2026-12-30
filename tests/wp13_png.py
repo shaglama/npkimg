@@ -13,31 +13,12 @@ from suite import ROOT
 import numpy as np
 import PIL.Image
 import png as pypng
+from pngfile import MARK, build, chunk, chunks, png
 
 sys.path.insert(0, str(ROOT / "tools"))
 import gen_srgb_lut as lut
 
 rng = np.random.default_rng(13)
-MARK = b"\x89PNG\r\n\x1a\n"
-
-
-def chunk(kind: bytes, data: bytes, damage: int = 0) -> bytes:
-    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) ^ damage)
-
-
-def chunks(file: bytes) -> list[tuple[bytes, bytes]]:
-    out, at = [], 8
-    while at < len(file):
-        n = int.from_bytes(file[at:at + 4])
-        out.append((file[at + 4:at + 8], file[at + 8:at + 8 + n]))
-        at += 12 + n
-    return out
-
-
-def build(parts: list[tuple[bytes, bytes]]) -> bytes:
-    return MARK + b"".join(chunk(*p) for p in parts)
-
-
 def pillow(file: bytes) -> np.ndarray:
     return np.asarray(PIL.Image.open(io.BytesIO(file)).convert("RGBA"))
 
@@ -85,46 +66,6 @@ assert wrong == {"xc1n0g08": "ErrInvalidPngColorBitDepth", "xc9n2c08": "ErrInval
 
 
 # --- Files written here: every kind and depth, interlaced and not, at every width up to 40, with split data and a key colour
-def filtered(rows: list[bytes], step: int) -> bytes:
-    """Rows with a random filter each."""
-    out, above = b"", bytes(len(rows[0]) if rows else 0)
-    for row in rows:
-        f = int(rng.integers(0, 5))
-        line = np.frombuffer(row, np.uint8).astype(int)
-        a = np.concatenate([np.zeros(step, int), line[:-step]])[:len(line)]
-        b = np.frombuffer(above, np.uint8).astype(int)
-        c = np.concatenate([np.zeros(step, int), b[:-step]])[:len(line)]
-        p = a + b - c
-        paeth = np.where((abs(p - a) <= abs(p - b)) & (abs(p - a) <= abs(p - c)), a, np.where(abs(p - b) <= abs(p - c), b, c))
-        out += bytes([f]) + ((line - (0, a, b, (a + b) // 2, paeth)[f]) % 256).astype(np.uint8).tobytes()
-        above = row
-    return out
-
-
-def png(px: np.ndarray, kind: int, depth: int, laced: bool, extra: list[tuple[bytes, bytes]] = [], pieces: int = 1) -> bytes:
-    """`px` has the stored samples, height x width x samples."""
-    h, w, n = px.shape
-
-    def packed(part: np.ndarray) -> list[bytes]:
-        if depth == 16:
-            return [row.astype(">u2").tobytes() for row in part]
-        if depth == 8:
-            return [row.astype(np.uint8).tobytes() for row in part]
-        bits = (part[..., None] >> np.arange(depth - 1, -1, -1) & 1).reshape(part.shape[0], -1).astype(np.uint8)
-        return [row.tobytes() for row in np.packbits(bits, axis=1)]
-
-    step = max(1, n * depth // 8)
-    if laced:
-        passes = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
-        data = b"".join(filtered(packed(px[y::dy, x::dx]), step) for x, y, dx, dy in passes if px[y::dy, x::dx].size)
-    else:
-        data = filtered(packed(px), step)
-    z = zlib.compress(data, int(rng.integers(0, 10)))
-    cuts = sorted(rng.integers(0, len(z) + 1, pieces - 1).tolist())
-    idat = [(b"IDAT", z[a:b]) for a, b in zip([0, *cuts], [*cuts, len(z)])]
-    return build([(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, kind, 0, 0, laced)), *extra, *idat, (b"IEND", b"")])
-
-
 KINDS = {0: (1, (1, 2, 4, 8, 16)), 2: (3, (8, 16)), 3: (1, (1, 2, 4, 8)), 4: (2, (8, 16)), 6: (4, (8, 16))}
 files, wants = [], []
 for w in range(1, 41):

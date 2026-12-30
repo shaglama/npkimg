@@ -1,0 +1,66 @@
+mod:probe;
+
+// What a file is, from its first bytes, without allocating.
+use "../contracts/pixel_types.npk".*;
+use "../session/byte_cursor.npk".*;
+use "./bmp_ico_cur.npk".{bmp_head};
+use "./netpbm_tga.npk".{netpbm_head, tga_head};
+use "./png_apng.npk".{png_head};
+use "./qoi.npk".{qoi_head};
+
+// Whether the bytes begin with `mark`, or are the beginning of it.
+func:begins = bool(fixed uint8[]:src, int64:at, string:mark) never fails {
+    int64:n = string_byte_length(mark);
+    fixed uint8[]:want = string_bytes(mark);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (at + i >= src.len) { pass true; }
+        if (src[at + i] != want[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// The format whose mark the bytes have. TGA has none and is never answered.
+pub func:sniff_format = ImgFormat(fixed uint8[]:src) never fails {
+    if (src.len == 0i64) { pass ImgFormat.Unknown; }
+    if ((src[0i64] == 137u8) && (raw begins(src, 1i64, "PNG"))) { pass ImgFormat.Png; }
+    if (raw begins(src, 0i64, "GIF8")) { pass ImgFormat.Gif; }
+    if ((raw begins(src, 0i64, "RIFF")) && (raw begins(src, 8i64, "WEBP"))) { pass ImgFormat.Webp; }
+    if (raw begins(src, 0i64, "qoif")) { pass ImgFormat.Qoi; }
+    if (raw begins(src, 0i64, "BM")) { pass ImgFormat.Bmp; }
+    if (src[0i64] == 80u8) {
+        if (src.len == 1i64) { pass ImgFormat.Netpbm; }
+        if ((src[1i64] >= 49u8) && (src[1i64] <= 55u8)) { pass ImgFormat.Netpbm; }
+    }
+    if (src[0i64] == 255u8) {
+        if (src.len < 3i64) { pass ImgFormat.Jpeg; }
+        if ((src[1i64] == 216u8) && (src[2i64] == 255u8)) { pass ImgFormat.Jpeg; }
+    }
+    if ((src[0i64] == 0u8) && (src.len >= 4i64)) {
+        if ((src[1i64] == 0u8) && (src[3i64] == 0u8) && (src[2i64] == 1u8)) { pass ImgFormat.Ico; }
+        if ((src[1i64] == 0u8) && (src[3i64] == 0u8) && (src[2i64] == 2u8)) { pass ImgFormat.Cur; }
+    }
+    pass ImgFormat.Unknown;
+};
+
+// The header of a file of a known format.
+pub func:codec_head = ImageHead(ImgFormat:f, fixed uint8[]:src) never fails {
+    pick (f) {
+        (ImgFormat.Netpbm) { pass (raw netpbm_head(src)); },
+        (ImgFormat.Tga)    { pass (raw tga_head(src)); },
+        (ImgFormat.Qoi)    { pass (raw qoi_head(src)); },
+        (ImgFormat.Bmp)    { pass (raw bmp_head(src)); },
+        (ImgFormat.Png)    { pass (raw png_head(src)); },
+        (*)                { pass (raw bad_head(ImgStatus.ErrUnsupportedFormat, f)); }
+    }
+};
+
+// The format, size and kind of an image. The first bytes of a file are enough, if its header is in them.
+pub func:probe_image = ImgHeaderInfo(fixed uint8[]:bytes) never fails {
+    ImgFormat:f = raw sniff_format(bytes);
+    if (f == ImgFormat.Unknown) {
+        pass (raw bad_head(is (bytes.len == 0i64) : ImgStatus.ErrTruncatedHeader : ImgStatus.ErrUnknownFormat, f)).info;
+    }
+    pass (raw codec_head(f, bytes)).info;
+};

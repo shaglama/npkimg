@@ -85,9 +85,9 @@ class Program:
         assert plain == fast, f"{self.prefix.name} {args}: -O0 and -O2 differ"
         return fast
 
-    def batch(self, what: str | list[str], cases: list[tuple], both: bool = False) -> list[tuple]:
+    def batch(self, what: str | list[str], cases: list[tuple], both: bool = False, many: bool = False) -> list[tuple]:
         """Runs many cases in one process (tests/batch.npk). A case is up to six integers and then bytes, an answer is
-        four integers and then bytes."""
+        four integers and then bytes. With `many` a case may have any number of answers."""
         with tempfile.NamedTemporaryFile(dir=self.folder) as file:
             for *numbers, data in cases:
                 file.write(struct.pack("<7q", len(data), *numbers, *[0] * (6 - len(numbers))) + data)
@@ -99,7 +99,7 @@ class Program:
             size, *numbers = struct.unpack_from("<5q", out, at)
             answers.append((*numbers, out[at + 40:at + 40 + size]))
             at += 40 + size
-        assert at == len(out) and len(answers) == len(cases), f"{what}: {len(answers)} answers to {len(cases)} cases"
+        assert at == len(out) and (many or len(answers) == len(cases)), f"{what}: {len(answers)} answers to {len(cases)} cases"
         return answers
 
     def no_floats(self) -> None:

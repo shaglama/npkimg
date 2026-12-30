@@ -6,6 +6,7 @@ mod:images;
 //   import: pixel format, out format, width, height, gap between rows
 // An image is answered as status, width, height, warnings and rows without gaps.
 use "../src/api/npkimg_api.npk".*;
+use "../src/session/byte_cursor.npk".*;
 use "./batch.npk".*;
 use "./veil.npk".*;
 
@@ -38,13 +39,18 @@ func:show = NIL(ImgSession->:s, DecodeResult:r) never fails {
     pass NIL;
 };
 
+func:decode_some = DecodeResult(ImgSession->:s, ImgFormat:f, fixed uint8[]:src, ImageLimits:lim, DecodeOptions:opt) never fails {
+    if (f == ImgFormat.Unknown) { pass (raw decode_auto(s, src, lim, opt)); }
+    pass (raw decode_as(s, f, src, lim, opt));
+};
+
 func:decode = NIL(ImgSession->:s, ImgFormat:f, int64[6]:n, fixed uint8[]:src) never fails {
     ImageLimits:lim = DEFAULT_GUI_IMAGE_LIMITS;
     if (n[3i64] > 0i64) { lim.max_alloc_bytes = n[3i64]; }
     DecodeOptions:opt = DecodeOptions{ out_format: PIXELS[n[0i64]], reduce_log2: n[1i64] =>! int32, apply_orientation: n[2i64] == 1i64,
                                        icon_target_px: n[4i64] =>! int32 };
     int64:before = s.held;
-    DecodeResult:r = raw decode_as(s, f, src, lim, opt);
+    DecodeResult:r = raw decode_some(s, f, src, lim, opt);
     if ((r.status != ImgStatus.Ok) && ((s.held != before) || (r.image.i != 0i64))) { drop say(STDERR, "a refused file left something behind"); }
     drop show(s, r);
     drop image_release(s, r.image);
@@ -78,6 +84,54 @@ func:encode = NIL(ImgSession->:s, ImgFormat:f, int64[6]:n, fixed uint8[]:src) ne
     pass NIL;
 };
 
+// anim: out format, the quota, how often to go through it, and how many frames at most. Answers with status, width, height and
+// frames, the loop count after that as a number, then for each frame its delay, whether it is the last, and its rows.
+func:play = NIL(ImgSession->:s, int64[6]:n, fixed uint8[]:src) never fails {
+    ImageLimits:lim = DEFAULT_GUI_IMAGE_LIMITS;
+    if (n[1i64] > 0i64) { lim.max_alloc_bytes = n[1i64]; }
+    if (n[3i64] > 0i64) { lim.max_anim_frames = n[3i64]; }
+    int64:before = s.held;
+    AnimInfo:a = raw anim_open(s, src, lim, PIXELS[n[0i64]]);
+    int64:w = a.width => int64;
+    int64:h = a.height => int64;
+    ImageSurface:info = raw image_surface(s, a.canvas);
+    int64:used = w * (raw bytes_per_pixel(info.format));
+    int64:held = 0i64;
+    buffer:head = buffer_new(8i64);
+    drop store_le64(head[0i64...8i64], 0i64, a.loop_count =>! uint64);
+    drop answer(a.status =>! int64, w, h, a.frame_count, head[0i64...8i64]);
+    int64:left = 5000i64;
+    int64:rounds = n[2i64];
+    while ((a.status == ImgStatus.Ok) && (left > 0i64)) decreases left {
+        left = left - 1i64;
+        AnimFrame:f = raw anim_next_frame(s, a.anim, src);
+        if (held == 0i64) { held = s.held; }
+        if (held != s.held) { drop say(STDERR, "the memory of the animation grows"); }
+        buffer:rows = buffer_new(used * h);
+        int64:y = 0i64;
+        while ((y < h) && (f.status == ImgStatus.Ok)) decreases (h - y) {
+            fixed uint8[]:px = raw image_pixels(s, a.canvas);
+            drop copy_bytes(rows[0i64...rows.len], y * used, px, y * (info.stride_bytes => int64), used);
+            y = y + 1i64;
+        }
+        drop answer(f.status =>! int64, f.delay_ms, is (f.is_last) : 1i64 : 0i64, 0i64, rows[0i64...(is (f.status == ImgStatus.Ok) : (used * h) : 0i64)]);
+        if (f.status != ImgStatus.Ok) { left = 0i64; }
+        else if (f.is_last) { rounds = rounds - 1i64; if (rounds <= 0i64) { left = 0i64; } else { drop anim_rewind(s, a.anim); } }
+    }
+    drop anim_close(s, a.anim);
+    drop anim_close(s, a.anim);
+    if (s.held != before) { drop say(STDERR, "a closed animation left something behind"); }
+    pass NIL;
+};
+
+// probe: status, format, size, and as bytes: bit depth, channels, alpha, animated
+func:probe = NIL(fixed uint8[]:src) never fails {
+    ImgHeaderInfo:p = raw probe_image(src);
+    uint8[5]:more = [p.bit_depth, p.channels, is (p.has_alpha) : 1u8 : 0u8, is (p.is_animated) : 1u8 : 0u8, 0u8];
+    drop answer(p.status =>! int64, p.format =>! int64, p.width => int64, p.height => int64, more[0i64...4i64]);
+    pass NIL;
+};
+
 func:main = int32(cstring[]:argv) {
     if (argv.len < 3i64) { exit 0i32; }
     string:what = raw arg(argv, 1i64);
@@ -91,6 +145,8 @@ func:main = int32(cstring[]:argv) {
         fixed uint8[]:src = file.bytes[c.from...c.to];
         if (string_equals(what, "decode"))      { drop decode(@s, f, c.n, src); }
         else if (string_equals(what, "encode")) { drop encode(@s, f, c.n, src); }
+        else if (string_equals(what, "anim"))   { drop play(@s, c.n, src); }
+        else if (string_equals(what, "probe"))  { drop probe(src); }
         else {
             PixelFormat:from = PIXELS[c.n[0i64]];
             int64:stride = c.n[2i64] * (raw bytes_per_pixel(from)) + c.n[4i64];
