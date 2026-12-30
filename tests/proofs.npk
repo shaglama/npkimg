@@ -7,8 +7,11 @@ use "../src/session/anim_canvas.npk".{Area, Blend, FrameHead, clear_area, copy_a
 use "../src/session/byte_cursor.npk".*;
 use "../src/codecs/bmp_ico_cur.npk".*;
 use "../src/codecs/gif.npk".*;
+use "../src/codecs/jpeg_exif.npk".*;
+use "../src/codecs/jpeg_huff_idct.npk".*;
 use "../src/codecs/netpbm_tga.npk".*;
 use "../src/codecs/png_apng.npk".*;
+use "../src/codecs/png_filters.npk".{unfilter_row};
 use "../src/codecs/qoi.npk".*;
 use "../src/contracts/compress_port.npk".{Inflater, ZStep};
 use "./veil.npk".*;
@@ -115,6 +118,16 @@ pub func:bmp_harness = int32() never fails {
     ImgStatus:s = raw bmp_decode(src[0i64...n], @k, @b);
     if (s == ImgStatus.ErrOutputTooSmall) { pass 1i32; }
     pass 0i32;
+};
+
+// The sink and the filters of PNG have harnesses of their own. For the codecs that use them, these stand in their place. That
+// keeps vectors out of the analysis, which take it many times as long.
+pub func:sink_row8_model = NIL(RowSink->:k, int64:y, uint8[]:rgba) never fails { drop veil_bytes(rgba); pass NIL; };
+pub func:sink_row16_model = NIL(RowSink->:k, int64:y, uint8[]:rgba) never fails { drop veil_bytes(rgba); pass NIL; };
+
+pub func:unfilter_model = bool(uint8[]:rows, int64:at, int64:above, int64:n, int64:step, uint8:filter) never fails {
+    drop veil_bytes(rows);
+    pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64);
 };
 
 // What NIKOS sees in place of the inflater of npkcompress, which has proofs of its own: any bytes, any progress and any
@@ -286,6 +299,126 @@ pub func:gif_harness = int32() never fails {
     pass 0i32;
 };
 
+pub func:jpeg_parse_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    discard(raw jpeg_head(src[0i64...n]));
+    pass 0i32;
+};
+
+func:jpeg_info = JpegInfo(fixed uint8[]:src, int64:count, int64:hs, int64:vs, bool:progressive, int64:adobe) never fails {
+    JpegInfo:p = raw jpeg_error(ImgStatus.Ok);
+    p.w = 5i64;
+    p.h = 3i64;
+    p.count = count;
+    p.progressive = progressive;
+    p.scan = raw veil_int(9i64, 0i64, ROOM);
+    p.adobe = adobe;
+    p.id = [src[1i64] => int64, src[2i64] => int64, src[3i64] => int64, src[4i64] => int64];
+    p.hs = [hs, 1i64, 1i64, 1i64];
+    p.vs = [vs, 1i64, 1i64, 1i64];
+    p.tq = [raw veil_int(0i64, 0i64, 3i64), raw veil_int(1i64, 0i64, 3i64), raw veil_int(1i64, 0i64, 3i64), raw veil_int(0i64, 0i64, 3i64)];
+    pass p;
+};
+
+pub func:jpeg_tables_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    List<uint32>:huff = raw filled(HUFF_WORDS * HUFF_TABLES, 0u32);
+    List<int32>:quant = raw filled(256i64, 1i32);
+    int64:have = 0i64;
+    discard(raw read_quant(src[0i64...n], quant[0i64...256i64], @have));
+    discard(raw read_huffman(src[0i64...n], huff[0i64...(HUFF_WORDS * HUFF_TABLES)]));
+    discard(raw read_scan(src[0i64...n], raw next_segment(src[0i64...n], 0i64), raw jpeg_info(src[0i64...ROOM], 3i64, 2i64, 2i64, true, -1i64)));
+    pass 0i32;
+};
+
+// A block of either kind of scan, with any tables, from any state.
+pub func:jpeg_block_harness = int32() never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    List<uint32>:t = raw filled(HUFF_WORDS, (raw veil_int(9i64, 0i64, 70000i64)) =>! uint32);
+    List<int32>:b = raw filled(64i64, 0i32);
+    List<int32>:q = raw filled(64i64, 255i32);
+    buffer:c = buffer_new(128i64);
+    drop veil_bytes(c[0i64...128i64]);
+    Segment:m = raw next_segment(src[0i64...n], 0i64);
+    Scan:s = raw read_scan(src[0i64...n], m, raw jpeg_info(src[0i64...ROOM], 3i64, 2i64, 2i64, true, -1i64));
+    Progress:at = Progress{ bits: raw bits_from(raw veil_int(3i64, 0i64, 999i64)), dc: [raw veil_int(3i64, -99i64, 99i64), 0i64, 0i64, 0i64],
+                            runs: raw veil_int(0i64, 0i64, 999i64), interval: 0i64, left: 0i64, lost: false, damaged: false };
+    int64:i = raw veil_int(0i64, 0i64, 3i64);
+    int64:round = 0i64;
+    while (round < 3i64) decreases (3i64 - round) {
+        discard(raw block_whole(@at, src[0i64...n], i, t[0i64...HUFF_WORDS], t[0i64...HUFF_WORDS], q[0i64...64i64], b[0i64...64i64]));
+        discard(raw block_part(@at, src[0i64...n], s, i, t[0i64...HUFF_WORDS], c[0i64...128i64]));
+        round = round + 1i64;
+    }
+    pass 0i32;
+};
+
+// From the window to the sink, for each way of spreading.
+func:jpeg_rows_with = NIL(int64:count, int64:hs, int64:vs) never fails {
+    buffer:src = raw any_file();
+    JpegInfo:p = raw jpeg_info(src[0i64...ROOM], count, hs, vs, false, raw veil_int(0i64, -1i64, 2i64));
+    Layout:l = raw lay_out(p);
+    buffer:planes = buffer_new(l.planes);
+    buffer:lines = buffer_new(84i64);
+    buffer:row = buffer_new(20i64);
+    drop veil_bytes(planes[0i64...l.planes]);
+    RowSink:k = raw plain_sink(5i64, 3i64);
+    discard(raw emit_rows(planes[0i64...l.planes], l, p, raw veil_int(0i64, 0i64, 3i64), raw veil_int(1i64, 0i64, 9i64), lines[0i64...84i64], row[0i64...20i64], @k));
+    pass NIL;
+};
+
+pub func:jpeg_rows_harness = int32() never fails {
+    drop jpeg_rows_with(3i64, 2i64, 2i64);
+    drop jpeg_rows_with(4i64, 1i64, 1i64);
+    pass 0i32;
+};
+pub func:jpeg_rows_more_harness = int32() never fails {
+    drop jpeg_rows_with(3i64, 2i64, 1i64);
+    drop jpeg_rows_with(3i64, 1i64, 2i64);
+    drop jpeg_rows_with(3i64, 4i64, 1i64);
+    drop jpeg_rows_with(1i64, 1i64, 1i64);
+    pass 0i32;
+};
+
+// These stand for the functions that the harnesses above cover, while the way through a whole file is analyzed.
+pub func:block_whole_model = int64(Progress->:s, fixed uint8[]:src, int64:i, fixed uint32[]:dc, fixed uint32[]:ac, fixed int32[]:q, int32[]:b) never fails {
+    s.bits.at = s.bits.at + (raw veil_int(0i64, 0i64, 9i64));
+    b[raw veil_int(0i64, 0i64, 63i64)] = (raw veil_int(0i64, -99i64, 99i64)) =>! int32;
+    pass (raw veil_int(0i64, -1i64, 63i64));
+};
+pub func:block_part_model = bool(Progress->:s, fixed uint8[]:src, Scan:n, int64:i, fixed uint32[]:t, uint8[]:c) never fails {
+    s.bits.at = s.bits.at + (raw veil_int(0i64, 0i64, 9i64));
+    c[raw veil_int(0i64, 0i64, 127i64)] = 1u8;
+    pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64);
+};
+pub func:idct_model = NIL(int32[]:b, int64:last, uint8[]:out, int64:at, int64:stride) never fails {
+    int64:y = 0i64;
+    while (y < 8i64) decreases (8i64 - y) { out[at + y * stride + 7i64] = 1u8; y = y + 1i64; }
+    pass NIL;
+};
+pub func:emit_model = int64(fixed uint8[]:planes, Layout:l, JpegInfo:p, int64:from, int64:mcu_rows, uint8[]:lines, uint8[]:row, RowSink->:k) never fails { pass from; };
+pub func:quant_model = ImgStatus(fixed uint8[]:data, int32[]:quant, int64->:have) never fails { <-have = 15i64; pass ImgStatus.Ok; };
+pub func:huffman_model = ImgStatus(fixed uint8[]:data, uint32[]:huff) never fails { pass ImgStatus.Ok; };
+pub func:defaults_model = NIL(uint32[]:tables) never fails { pass NIL; };
+
+// All segments and scans of a file, for an image of 5 x 3 pixels.
+func:jpeg_with = NIL(int64:count, int64:hs, int64:vs, bool:progressive, int64:adobe) never fails {
+    buffer:src = raw any_file();
+    int64:n = raw veil_int(ROOM, 0i64, ROOM);
+    Budget:b = raw budget();
+    RowSink:k = raw plain_sink(5i64, 3i64);
+    discard(raw jpeg_pixels(src[0i64...n], raw jpeg_info(src[0i64...ROOM], count, hs, vs, progressive, adobe), @k, @b));
+    pass NIL;
+};
+
+pub func:jpeg_harness      = int32() never fails { drop jpeg_with(3i64, 2i64, 2i64, false, -1i64); pass 0i32; };
+pub func:jpeg_grey_harness = int32() never fails { drop jpeg_with(1i64, 1i64, 1i64, true, -1i64);  pass 0i32; };
+pub func:jpeg_pro_harness  = int32() never fails { drop jpeg_with(3i64, 2i64, 1i64, true, -1i64);  pass 0i32; };
+pub func:jpeg_cmyk_harness = int32() never fails { drop jpeg_with(4i64, 1i64, 2i64, false, 2i64);  pass 0i32; };
+
 func:surface = ImageSurface(PixelFormat:f) pure never fails {
     pass ImageSurface{ id: NO_IMAGE, width: 5i32, height: 3i32, stride_bytes: (raw stride_of(5i64, f)) =>! int32, format: f, cicp: CICP_SRGB,
                        exif_orientation: 1u8, color_flags: 0u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: 3i64 * (raw stride_of(5i64, f)) };
@@ -310,7 +443,9 @@ func:main = int32(cstring[]:argv) {
               + (raw tga_harness()) + (raw qoi_harness()) + (raw encode_harness()) + (raw bmp_harness()) + (raw png_parse_harness()) + (raw png_icc_harness())
               + (raw png_palette_harness()) + (raw png_grey_harness()) + (raw png_rgb_harness()) + (raw png_rgba_harness()) + (raw png_wide_harness())
               + (raw png_grey_alpha_harness()) + (raw apng_harness()) + (raw canvas_harness()) + (raw canvas_wide_harness()) + (raw icon_harness()) + (raw gif_parse_harness())
-              + (raw gif_harness());
+              + (raw gif_harness()) + (raw jpeg_parse_harness()) + (raw jpeg_tables_harness()) + (raw jpeg_block_harness())
+              + (raw jpeg_rows_harness()) + (raw jpeg_rows_more_harness()) + (raw jpeg_harness()) + (raw jpeg_grey_harness()) + (raw jpeg_pro_harness())
+              + (raw jpeg_cmyk_harness());
     exit bad;
 };
 

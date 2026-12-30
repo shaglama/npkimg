@@ -14,6 +14,7 @@ use "../session/row_sink.npk".*;
 use "../color/premul_swizzle.npk".*;
 use "../codecs/bmp_ico_cur.npk".*;
 use "../codecs/gif.npk".*;
+use "../codecs/jpeg_exif.npk".*;
 use "../codecs/netpbm_tga.npk".*;
 use "../codecs/png_apng.npk".*;
 use "../codecs/qoi.npk".*;
@@ -28,6 +29,7 @@ func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, int64:target, RowS
         (ImgFormat.Cur)    { pass (raw icon_decode(src, target, k, b)); },
         (ImgFormat.Png)    { pass (raw png_decode(src, k, b)); },
         (ImgFormat.Gif)    { pass (raw gif_decode(src, k, b)); },
+        (ImgFormat.Jpeg)   { pass (raw jpeg_decode(src, k, b)); },
         (*)                { pass ImgStatus.ErrUnsupportedFormat; }
     }
 };
@@ -36,6 +38,7 @@ func:codec_decode = ImgStatus(ImgFormat:f, fixed uint8[]:src, int64:target, RowS
 func:codec_icc = buffer(ImgFormat:f, fixed uint8[]:src, int64:target, Budget->:b) never fails {
     pick (f) {
         (ImgFormat.Png) { pass (raw png_icc(src, b)); },
+        (ImgFormat.Jpeg) { pass (raw jpeg_icc(src, b)); },
         (ImgFormat.Ico) { pass (raw icon_icc(src, target, b)); },
         (ImgFormat.Cur) { pass (raw icon_icc(src, target, b)); },
         (*)             { pass buffer_new(0i64); }

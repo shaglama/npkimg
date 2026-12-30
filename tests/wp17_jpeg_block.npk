@@ -1,0 +1,106 @@
+mod:wp17_jpeg_block;
+
+// idct: 64 int32, natural order, and as the first number the last place in the zigzag: answers 64 bytes
+// table: a DHT table; answers its status, and the length and symbol of the code that each 16-bit string begins with
+// bits: how many bits to take at a time; the bytes are a scan: answers all of them as one byte each
+use "../src/codecs/jpeg_huff_idct.npk".*;
+use "../src/contracts/errors.npk".*;
+use "../src/session/byte_cursor.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+pub func:nikos_proof_harness = int32() never fails {
+    buffer:src = buffer_new(64i64);
+    drop veil_bytes(src[0i64...64i64]);
+    int64:n = raw veil_int(64i64, 0i64, 64i64);
+    List<uint32>:t = raw filled(HUFF_WORDS * HUFF_TABLES, 0u32);
+    drop huff_defaults(t[0i64...(HUFF_WORDS * HUFF_TABLES)]);
+    discard(raw huff_build(t[0i64...HUFF_WORDS], src[0i64...n]));
+    BitStream:r = raw bits_from(raw veil_int(3i64, 0i64, 99i64));
+    int64:sum = 0i64;
+    int64:i = 0i64;
+    while (i < 40i64) decreases (40i64 - i) {
+        int64:s = raw next_symbol(@r, src[0i64...n], t[0i64...HUFF_WORDS]);
+        int64:v = raw take(@r, s & 15i64);
+        sum = sum | (raw extend(v, s & 15i64));
+        i = i + 1i64;
+    }
+    List<int32>:b = raw filled(64i64, (sum & 65535i64) =>! int32);
+    buffer:out = buffer_new(200i64);
+    drop idct_block(b[0i64...64i64], raw veil_int(5i64, 0i64, 63i64), out[0i64...200i64], raw veil_int(0i64, 0i64, 99i64), raw veil_int(8i64, 0i64, 99i64));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit (raw nikos_proof_harness()); }
+    string:what = raw arg(argv, 1i64);
+    FileBytes:file = raw load_file(raw arg(argv, 2i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        fixed uint8[]:src = file.bytes[c.from...c.to];
+        if (string_equals(what, "idct")) {
+            List<int32>:b = raw list_init::<int32>(64i64);
+            int64:i = 0i64;
+            while (i < 64i64) decreases (64i64 - i) { drop list_push(@b, (raw load_le32(src, i * 4i64)) =>! int32); i = i + 1i64; }
+            buffer:out = buffer_new(64i64);
+            drop idct_block(b[0i64...64i64], c.n[0i64], out[0i64...64i64], 0i64, 8i64);
+            int64:left = 0i64;
+            i = 0i64;
+            while (i < 64i64) decreases (64i64 - i) { if (b[i] != 0i32) { left = left + 1i64; } i = i + 1i64; }
+            drop answer(left, 0i64, 0i64, 0i64, out[0i64...64i64]);
+        } else if (string_equals(what, "table")) {
+            List<uint32>:t = raw filled(HUFF_WORDS, 7u32);
+            ImgStatus:s = raw huff_build(t[0i64...HUFF_WORDS], src);
+            buffer:out = buffer_new(131072i64);
+            buffer:two = buffer_new(4i64);
+            int64:v = 0i64;
+            while ((v < 65536i64) && (s == ImgStatus.Ok)) decreases (65536i64 - v) {
+                BitStream:r = BitStream{ bits: (v =>! uint64) << 16u64, count: 32i64, at: 0i64, fed: 0i64 };
+                int64:symbol = raw next_symbol(@r, two[0i64...4i64], t[0i64...HUFF_WORDS]);
+                out[v * 2i64] = (is (symbol < 0i64) : 0i64 : (32i64 - r.count)) =>! uint8;
+                out[v * 2i64 + 1i64] = (is (symbol < 0i64) : 0i64 : symbol) =>! uint8;
+                v = v + 1i64;
+            }
+            drop answer(s =>! int64, 0i64, 0i64, 0i64, out[0i64...(is (s == ImgStatus.Ok) : 131072i64 : 0i64)]);
+        } else {
+            BitStream:r = raw bits_from(0i64);
+            int64:n = c.n[0i64];
+            buffer:out = buffer_new(src.len * 8i64 + 32i64);
+            int64:to = 0i64;
+            bool:more = true;
+            while (more) decreases (out.len - to) {
+                drop refill(@r, src);
+                int64:v = raw take(@r, n);
+                more = (!(raw ran_out(@r))) && (to + n < out.len);
+                int64:i = 0i64;
+                while (more && (i < n)) decreases (n - i) { out[to] = ((v >> (n - 1i64 - i)) & 1i64) =>! uint8; to = to + 1i64; i = i + 1i64; }
+            }
+            drop answer(r.at, 0i64, 0i64, 0i64, out[0i64...to]);
+        }
+        at = c.to;
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

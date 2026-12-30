@@ -1,0 +1,272 @@
+mod:jpeg_huff_idct;
+
+// The parts of JPEG that work on a block of 8 x 8: Huffman codes, the bits of a scan, and the inverse DCT.
+use "../contracts/errors.npk".*;
+use "../session/byte_cursor.npk".*;
+
+// Where coefficient k of a block is in it: they come in a zigzag from the top left corner.
+pub fixed int64[64]:NATURAL = [
+    0i64, 1i64, 8i64, 16i64, 9i64, 2i64, 3i64, 10i64, 17i64, 24i64, 32i64, 25i64, 18i64, 11i64, 4i64, 5i64,
+    12i64, 19i64, 26i64, 33i64, 40i64, 48i64, 41i64, 34i64, 27i64, 20i64, 13i64, 6i64, 7i64, 14i64, 21i64, 28i64,
+    35i64, 42i64, 49i64, 56i64, 57i64, 50i64, 43i64, 36i64, 29i64, 22i64, 15i64, 23i64, 30i64, 37i64, 44i64, 51i64,
+    58i64, 59i64, 52i64, 45i64, 38i64, 31i64, 39i64, 46i64, 53i64, 60i64, 61i64, 54i64, 47i64, 55i64, 62i64, 63i64
+];
+
+// --- Huffman tables --------------------------------------------------------
+
+// A table is HUFF_WORDS words. The first 512 answer the next nine bits at once: the length of the code and its symbol above
+// that, or 0 when the code is longer. Then come the 256 symbols in the order of their codes, and for each length the
+// largest code plus one, and what to add to a code to get the place of its symbol.
+pub fixed int64:HUFF_WORDS = 802i64;
+pub fixed int64:HUFF_TABLES = 8i64;             // four for DC, then four for AC
+fixed int64:LOOK = 9i64;
+fixed int64:SYMBOLS = 512i64;
+fixed int64:LIMITS = 768i64;
+fixed int64:OFFSETS = 785i64;
+
+// Annex K.3: the 16 counts, then the symbols.
+fixed uint8[28]:DC_LUMA = [
+    0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8
+];
+fixed uint8[178]:AC_LUMA = [
+    0u8, 2u8, 1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8, 5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8, 1u8, 2u8, 3u8, 0u8, 4u8, 17u8, 5u8, 18u8, 33u8, 49u8, 65u8, 6u8,
+    19u8, 81u8, 97u8, 7u8, 34u8, 113u8, 20u8, 50u8, 129u8, 145u8, 161u8, 8u8, 35u8, 66u8, 177u8, 193u8, 21u8, 82u8, 209u8, 240u8, 36u8, 51u8, 98u8,
+    114u8, 130u8, 9u8, 10u8, 22u8, 23u8, 24u8, 25u8, 26u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 67u8, 68u8,
+    69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 115u8,
+    116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 131u8, 132u8, 133u8, 134u8, 135u8, 136u8, 137u8, 138u8, 146u8, 147u8, 148u8, 149u8, 150u8, 151u8,
+    152u8, 153u8, 154u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8, 168u8, 169u8, 170u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8, 184u8, 185u8, 186u8,
+    194u8, 195u8, 196u8, 197u8, 198u8, 199u8, 200u8, 201u8, 202u8, 210u8, 211u8, 212u8, 213u8, 214u8, 215u8, 216u8, 217u8, 218u8, 225u8, 226u8, 227u8,
+    228u8, 229u8, 230u8, 231u8, 232u8, 233u8, 234u8, 241u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8, 250u8
+];
+fixed uint8[28]:DC_CHROMA = [
+    0u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8
+];
+fixed uint8[178]:AC_CHROMA = [
+    0u8, 2u8, 1u8, 2u8, 4u8, 4u8, 3u8, 4u8, 7u8, 5u8, 4u8, 4u8, 0u8, 1u8, 2u8, 119u8, 0u8, 1u8, 2u8, 3u8, 17u8, 4u8, 5u8, 33u8, 49u8, 6u8, 18u8, 65u8,
+    81u8, 7u8, 97u8, 113u8, 19u8, 34u8, 50u8, 129u8, 8u8, 20u8, 66u8, 145u8, 161u8, 177u8, 193u8, 9u8, 35u8, 51u8, 82u8, 240u8, 21u8, 98u8, 114u8,
+    209u8, 10u8, 22u8, 36u8, 52u8, 225u8, 37u8, 241u8, 23u8, 24u8, 25u8, 26u8, 38u8, 39u8, 40u8, 41u8, 42u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 67u8,
+    68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8,
+    115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 130u8, 131u8, 132u8, 133u8, 134u8, 135u8, 136u8, 137u8, 138u8, 146u8, 147u8, 148u8, 149u8,
+    150u8, 151u8, 152u8, 153u8, 154u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8, 168u8, 169u8, 170u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8, 184u8,
+    185u8, 186u8, 194u8, 195u8, 196u8, 197u8, 198u8, 199u8, 200u8, 201u8, 202u8, 210u8, 211u8, 212u8, 213u8, 214u8, 215u8, 216u8, 217u8, 218u8, 226u8,
+    227u8, 228u8, 229u8, 230u8, 231u8, 232u8, 233u8, 234u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8, 250u8
+];
+
+// Builds a table from the 16 counts of codes per length and then the symbols, which is how a DHT segment has them. The codes have to
+// fit, and `src` has to have all the symbols.
+pub func:huff_build = ImgStatus(uint32[]:t, fixed uint8[]:src) never fails {
+    if ((t.len < HUFF_WORDS) || (src.len < 16i64)) { pass ImgStatus.ErrTruncatedData; }
+    int64:i = 0i64;
+    while (i < HUFF_WORDS) decreases (HUFF_WORDS - i) { t[i] = 0u32; i = i + 1i64; }
+    int64:code = 0i64;
+    int64:place = 0i64;
+    int64:length = 1i64;
+    while (length <= 16i64) decreases (16i64 - length) {
+        int64:n = src[length - 1i64] => int64;
+        if (code + n > (1i64 << length)) { pass ImgStatus.ErrInvalidHuffmanTable; }
+        if ((place + n > 256i64) || (16i64 + place + n > src.len)) { pass ImgStatus.ErrInvalidHuffmanTable; }
+        t[OFFSETS + length] = ((place - code) & 4294967295i64) =>! uint32;
+        int64:j = 0i64;
+        while (j < n) decreases (n - j) {
+            uint32:symbol = src[16i64 + place + j] => uint32;
+            t[SYMBOLS + place + j] = symbol;
+            if (length <= LOOK) {
+                // All nine-bit strings that begin with this code
+                int64:at = (code + j) << (LOOK - length);
+                int64:stop = at + (1i64 << (LOOK - length));
+                while (at < stop) decreases (stop - at) { t[at] = (symbol << 8u32) | (length =>! uint32); at = at + 1i64; }
+            }
+            j = j + 1i64;
+        }
+        code = code + n;
+        place = place + n;
+        t[LIMITS + length] = is (n > 0i64) : (code =>! uint32) : 0u32;
+        code = code << 1i64;
+        length = length + 1i64;
+    }
+    pass ImgStatus.Ok;
+};
+
+// The typical tables of Annex K.3, for files that bring none, as the frames of Motion JPEG do.
+pub func:huff_defaults = NIL(uint32[]:tables) never fails {
+    discard(raw huff_build(tables[0i64...HUFF_WORDS], DC_LUMA[0i64...DC_LUMA.len]));
+    discard(raw huff_build(tables[HUFF_WORDS...(2i64 * HUFF_WORDS)], DC_CHROMA[0i64...DC_CHROMA.len]));
+    discard(raw huff_build(tables[(4i64 * HUFF_WORDS)...(5i64 * HUFF_WORDS)], AC_LUMA[0i64...AC_LUMA.len]));
+    discard(raw huff_build(tables[(5i64 * HUFF_WORDS)...(6i64 * HUFF_WORDS)], AC_CHROMA[0i64...AC_CHROMA.len]));
+    pass NIL;
+};
+
+// --- The bits of a scan ----------------------------------------------------
+
+// The low `count` of `bits` are to be read next, the highest of them first. A scan ends at a marker. After that come zeros, and
+// `fed` says how many of the bits are not from the file.
+#[derive(Copy)]
+pub struct:BitStream = { uint64:bits; int64:count; int64:at; int64:fed; };
+
+pub func:bits_from = BitStream(int64:at) pure never fails { pass BitStream{ bits: 0u64, count: 0i64, at: at, fed: 0i64 }; };
+
+// Whether more bits have been read than there were.
+pub func:ran_out = bool(BitStream->:r) never fails { pass (r.count < r.fed); };
+
+// Makes sure that there are at least 32 bits. In a scan the byte FF is followed by a 0, which doesn't count.
+pub func:refill = NIL(BitStream->:r, fixed uint8[]:src) never fails {
+    if (r.count >= 32i64) { pass NIL; }
+    if ((r.fed == 0i64) && (src.len - r.at >= 4i64)) {
+        uint32:w = raw load_le32(src, r.at);
+        uint32:inverse = ~w;
+        if ((((inverse -% 16843009u32) & w) & 2155905152u32) == 0u32) {         // none of the four bytes is FF
+            uint32:turned = (w << 24u32) | ((w & 65280u32) << 8u32) | ((w >> 8u32) & 65280u32) | (w >> 24u32);
+            r.bits = (r.bits << 32u64) | (turned => uint64);
+            r.count = r.count + 32i64;
+            r.at = r.at + 4i64;
+            pass NIL;
+        }
+    }
+    while (r.count < 32i64) decreases (32i64 - r.count) {
+        uint64:v = 0u64;
+        bool:real = false;
+        if ((r.fed == 0i64) && (r.at < src.len)) {
+            v = src[r.at] => uint64;
+            if (v != 255u64) { real = true; r.at = r.at + 1i64; }
+            else if (r.at + 1i64 < src.len) {
+                if (src[r.at + 1i64] == 0u8) { real = true; r.at = r.at + 2i64; }
+            }
+        }
+        if (!real) { v = 0u64; r.fed = r.fed + 8i64; }
+        r.bits = (r.bits << 8u64) | v;
+        r.count = r.count + 8i64;
+    }
+    pass NIL;
+};
+
+// The next n bits, at most 16, after a refill.
+pub func:take = int64(BitStream->:r, int64:n) never fails {
+    r.count = r.count -% n;
+    pass (((r.bits >> ((r.count & 63i64) =>! uint64)) =>! int64) & ((1i64 << (n & 31i64)) -% 1i64));
+};
+
+// A number of n bits as JPEG writes it: the ones that begin with 0 are negative.
+pub func:extend = int64(int64:v, int64:n) pure never fails {
+    if (n == 0i64) { pass 0i64; }
+    pass (is (v < (1i64 << ((n -% 1i64) & 31i64))) : (v -% (1i64 << (n & 31i64)) +% 1i64) : v);
+};
+
+// The next symbol, or -1 when the bits are no code of the table. At least 16 bits are left for `take` after a refill here.
+pub func:next_symbol = int64(BitStream->:r, fixed uint8[]:src, fixed uint32[]:t) never fails {
+    drop refill(r, src);
+    int64:c = r.count;
+    int64:index = ((r.bits >> (((c -% LOOK) & 63i64) =>! uint64)) & 511u64) =>! int64;
+    uint32:e = t[index];
+    if (e != 0u32) {
+        r.count = c -% ((e & 31u32) => int64);
+        pass ((e >> 8u32) => int64);
+    }
+    int64:length = LOOK + 1i64;
+    while (length <= 16i64) decreases (16i64 - length) {
+        int64:code = ((r.bits >> (((c -% length) & 63i64) =>! uint64)) =>! int64) & ((1i64 << length) - 1i64);
+        if (code < (t[LIMITS + length] => int64)) {
+            int64:place = (code + (t[OFFSETS + length] => int64)) & 255i64;
+            r.count = c -% length;
+            pass (t[SYMBOLS + place] => int64);
+        }
+        length = length + 1i64;
+    }
+    pass -1i64;
+};
+
+// --- Inverse DCT -----------------------------------------------------------
+
+// The "slow" integer transform of the Independent JPEG Group (jidctint.c), with 12 multiplications, 13 bits for the constants and
+// two more kept between the passes. With 64 bits no value that a file can give comes near an overflow, so the wrapping operators
+// only leave out the checks.
+fixed int64:F_0_298 = 2446i64;
+fixed int64:F_0_390 = 3196i64;
+fixed int64:F_0_541 = 4433i64;
+fixed int64:F_0_765 = 6270i64;
+fixed int64:F_0_899 = 7373i64;
+fixed int64:F_1_175 = 9633i64;
+fixed int64:F_1_501 = 12299i64;
+fixed int64:F_1_847 = 15137i64;
+fixed int64:F_1_961 = 16069i64;
+fixed int64:F_2_053 = 16819i64;
+fixed int64:F_2_562 = 20995i64;
+fixed int64:F_3_072 = 25172i64;
+
+#[derive(Copy)]
+struct:Eight = { int64:a; int64:b; int64:c; int64:d; int64:e; int64:f; int64:g; int64:h; };
+
+// One row or column. `half` and `shift` round the results.
+func:transform = Eight(Eight:v, int64:half, int64:shift) pure never fails {
+    int64:z1 = (v.c +% v.g) *% F_0_541;
+    int64:t2 = z1 -% v.g *% F_1_847;
+    int64:t3 = z1 +% v.c *% F_0_765;
+    int64:t0 = ((v.a +% v.e) << 13i64) +% half;
+    int64:t1 = ((v.a -% v.e) << 13i64) +% half;
+    int64:t10 = t0 +% t3;
+    int64:t13 = t0 -% t3;
+    int64:t11 = t1 +% t2;
+    int64:t12 = t1 -% t2;
+
+    int64:y1 = (v.h +% v.b) *% F_0_899;
+    int64:y2 = (v.f +% v.d) *% F_2_562;
+    int64:z3 = v.h +% v.d;
+    int64:z4 = v.f +% v.b;
+    int64:z5 = (z3 +% z4) *% F_1_175;
+    z3 = z5 -% z3 *% F_1_961;
+    z4 = z5 -% z4 *% F_0_390;
+    int64:o0 = v.h *% F_0_298 -% y1 +% z3;
+    int64:o1 = v.f *% F_2_053 -% y2 +% z4;
+    int64:o2 = v.d *% F_3_072 -% y2 +% z3;
+    int64:o3 = v.b *% F_1_501 -% y1 +% z4;
+    pass Eight{ a: (t10 +% o3) >> shift, b: (t11 +% o2) >> shift, c: (t12 +% o1) >> shift, d: (t13 +% o0) >> shift,
+                e: (t13 -% o0) >> shift, f: (t12 -% o1) >> shift, g: (t11 -% o2) >> shift, h: (t10 -% o3) >> shift };
+};
+
+func:sample = uint8(int64:v) pure never fails {
+    int64:s = v +% 128i64;
+    pass (is (s < 0i64) : 0u8 : (is (s > 255i64) : 255u8 : (s =>! uint8)));
+};
+
+// Turns the 64 dequantized coefficients in b into samples, and b into zeros. `last` is the number in the zigzag of the last one that
+// may not be 0. The samples go into rows of `out` that are `stride` apart, the first one to `at`.
+pub func:idct_block = NIL(int32[]:b, int64:last, uint8[]:out, int64:at, int64:stride) never fails {
+    if (last <= 0i64) {
+        uint8:flat = raw sample(((b[0i64] => int64) +% 4i64) >> 3i64);
+        b[0i64] = 0i32;
+        int64:y = 0i64;
+        while (y < 8i64) decreases (8i64 - y) {
+            drop fill_bytes(out[(at + y * stride)...(at + y * stride + 8i64)], flat);
+            y = y + 1i64;
+        }
+        pass NIL;
+    }
+    // Columns first
+    int64:x = 0i64;
+    while (x < 8i64) decreases (8i64 - x) {
+        int32:c1 = b[x + 8i64]; int32:c2 = b[x + 16i64]; int32:c3 = b[x + 24i64]; int32:c4 = b[x + 32i64];
+        int32:c5 = b[x + 40i64]; int32:c6 = b[x + 48i64]; int32:c7 = b[x + 56i64];
+        int64:first = b[x] => int64;
+        if ((c1 | c2 | c3 | c4 | c5 | c6 | c7) == 0i32) {
+            int32:v = (first << 2i64) =>! int32;
+            b[x] = v; b[x + 8i64] = v; b[x + 16i64] = v; b[x + 24i64] = v;
+            b[x + 32i64] = v; b[x + 40i64] = v; b[x + 48i64] = v; b[x + 56i64] = v;
+        } else {
+            Eight:r = raw transform(Eight{ a: first, b: c1 => int64, c: c2 => int64, d: c3 => int64, e: c4 => int64, f: c5 => int64, g: c6 => int64, h: c7 => int64 }, 1024i64, 11i64);
+            b[x] = r.a =>! int32; b[x + 8i64] = r.b =>! int32; b[x + 16i64] = r.c =>! int32; b[x + 24i64] = r.d =>! int32;
+            b[x + 32i64] = r.e =>! int32; b[x + 40i64] = r.f =>! int32; b[x + 48i64] = r.g =>! int32; b[x + 56i64] = r.h =>! int32;
+        }
+        x = x + 1i64;
+    }
+    int64:y = 0i64;
+    while (y < 8i64) decreases (8i64 - y) {
+        int32[]:w = b[(y * 8i64)...(y * 8i64 + 8i64)];
+        uint8[]:to = out[(at + y * stride)...(at + y * stride + 8i64)];
+        Eight:r = raw transform(Eight{ a: w[0i64] => int64, b: w[1i64] => int64, c: w[2i64] => int64, d: w[3i64] => int64,
+                                       e: w[4i64] => int64, f: w[5i64] => int64, g: w[6i64] => int64, h: w[7i64] => int64 }, 131072i64, 18i64);
+        to[0i64] = raw sample(r.a); to[1i64] = raw sample(r.b); to[2i64] = raw sample(r.c); to[3i64] = raw sample(r.d);
+        to[4i64] = raw sample(r.e); to[5i64] = raw sample(r.f); to[6i64] = raw sample(r.g); to[7i64] = raw sample(r.h);
+        w[0i64] = 0i32; w[1i64] = 0i32; w[2i64] = 0i32; w[3i64] = 0i32; w[4i64] = 0i32; w[5i64] = 0i32; w[6i64] = 0i32; w[7i64] = 0i32;
+        y = y + 1i64;
+    }
+    pass NIL;
+};

@@ -1,0 +1,811 @@
+mod:jpeg_exif;
+
+// JPEG with Huffman codes and 8 bits a sample: baseline and extended (SOF0, SOF1) and progressive (SOF2). The pixels are those of
+// libjpeg's `djpeg -dct int`.
+use "../session/row_sink.npk".*;
+use "../session/byte_cursor.npk".*;
+use "../color/cicp_ycbcr.npk".*;
+use "./jpeg_huff_idct.npk".*;
+use "./exif.npk".*;
+
+fixed int64:SOI = 216i64;
+fixed int64:EOI = 217i64;
+fixed int64:SOS = 218i64;
+fixed int64:DQT = 219i64;
+fixed int64:DHT = 196i64;
+fixed int64:DRI = 221i64;
+fixed int64:APP0 = 224i64;
+fixed int64:APP1 = 225i64;
+fixed int64:APP2 = 226i64;
+fixed int64:APP14 = 238i64;
+fixed int64:MAX_SCANS = 64i64;
+fixed int64:MAX_ICC = 4194304i64;
+fixed int64[4]:NONE4 = [0i64, 0i64, 0i64, 0i64];
+
+// What the markers before the first scan say.
+#[derive(Copy)]
+pub struct:JpegInfo = {
+    ImgStatus:status;
+    int64:w; int64:h;
+    int64:count;                    // components: 1, 3 or 4
+    bool:progressive;
+    int64[4]:id;
+    int64[4]:hs; int64[4]:vs;       // their sampling factors
+    int64[4]:tq;                    // and quantization tables
+    int64:adobe;                    // the colour transform of APP14, or -1 without one
+    bool:jfif;
+    int64:orientation;
+    bool:has_icc;
+    int64:scan;                     // the first SOS marker, or 0
+};
+
+pub func:jpeg_error = JpegInfo(ImgStatus:s) pure never fails {
+    pass JpegInfo{ status: s, w: 0i64, h: 0i64, count: 0i64, progressive: false, id: NONE4, hs: NONE4, vs: NONE4, tq: NONE4, adobe: -1i64, jfif: false,
+                   orientation: 1i64, has_icc: false, scan: 0i64 };
+};
+
+// A marker and its segment.
+#[derive(Copy)]
+pub struct:Segment = { int64:kind; int64:mark; int64:at; int64:len; bool:whole; };
+
+func:stands_alone = bool(int64:kind) pure never fails { pass (((kind >= 208i64) && (kind <= 217i64)) || (kind == 1i64)); };
+
+// The next marker at or after `pos`. What stands before it is skipped, as libjpeg does. Kind 0 when there is none.
+pub func:next_segment = Segment(fixed uint8[]:src, int64:pos) never fails {
+    int64:at = pos;
+    while (at + 1i64 < src.len) decreases (src.len - at) {
+        if ((src[at] == 255u8) && (src[at + 1i64] != 0u8) && (src[at + 1i64] != 255u8)) {
+            int64:kind = src[at + 1i64] => int64;
+            if (raw stands_alone(kind)) { pass Segment{ kind: kind, mark: at, at: at + 2i64, len: 0i64, whole: true }; }
+            Cursor:c = raw cursor_at(at + 2i64);
+            int64:len = raw be16(@c, src);
+            if (c.short || (len < 2i64)) { pass Segment{ kind: kind, mark: at, at: src.len, len: 0i64, whole: false }; }
+            pass Segment{ kind: kind, mark: at, at: c.pos, len: len - 2i64, whole: (len - 2i64 <= src.len - c.pos) };
+        }
+        at = at + 1i64;
+    }
+    pass Segment{ kind: 0i64, mark: src.len, at: src.len, len: 0i64, whole: false };
+};
+
+func:read_frame = JpegInfo(fixed uint8[]:src, Segment:s, JpegInfo:before) never fails {
+    JpegInfo:p = before;
+    Cursor:c = raw cursor_at(s.at);
+    int64:precision = raw u8(@c, src);
+    p.h = raw be16(@c, src);
+    p.w = raw be16(@c, src);
+    p.count = raw u8(@c, src);
+    if (c.short || (!s.whole)) { pass (raw jpeg_error(ImgStatus.ErrTruncatedHeader)); }
+    if (precision != 8i64) { pass (raw jpeg_error(ImgStatus.ErrUnsupportedJpegPrecision)); }
+    if ((p.w == 0i64) || (p.h == 0i64)) { pass (raw jpeg_error(ImgStatus.ErrInvalidDimensions)); }
+    if ((s.len != 6i64 + 3i64 * p.count) || ((p.count != 1i64) && (p.count != 3i64) && (p.count != 4i64))) { pass (raw jpeg_error(ImgStatus.ErrInvalidHeader)); }
+    int64:i = 0i64;
+    while (i < p.count) decreases (p.count - i) {
+        p.id[i] = raw u8(@c, src);
+        int64:factors = raw u8(@c, src);
+        p.hs[i] = factors >> 4i64;
+        p.vs[i] = factors & 15i64;
+        p.tq[i] = raw u8(@c, src);
+        if ((p.hs[i] < 1i64) || (p.hs[i] > 4i64) || (p.vs[i] < 1i64) || (p.vs[i] > 4i64) || (p.tq[i] > 3i64)) { pass (raw jpeg_error(ImgStatus.ErrInvalidHeader)); }
+        i = i + 1i64;
+    }
+    // A single component has its own size, whatever its factors are.
+    if (p.count == 1i64) { p.hs[0i64] = 1i64; p.vs[0i64] = 1i64; }
+    p.progressive = s.kind == 194i64;
+    pass p;
+};
+
+pub func:jpeg_parse = JpegInfo(fixed uint8[]:src) never fails {
+    if (src.len < 2i64) { pass (raw jpeg_error(ImgStatus.ErrTruncatedHeader)); }
+    if ((src[0i64] != 255u8) || (src[1i64] != 216u8)) { pass (raw jpeg_error(ImgStatus.ErrUnknownFormat)); }
+    JpegInfo:p = raw jpeg_error(ImgStatus.Ok);
+    int64:pos = 2i64;
+    while (pos < src.len) decreases (src.len - pos) {
+        Segment:s = raw next_segment(src, pos);
+        if (s.kind == 0i64) { break; }
+        if ((s.kind == EOI) || (s.kind == SOS)) {
+            if (s.kind == SOS) { p.scan = s.mark; }
+            break;
+        }
+        if ((s.kind >= 192i64) && (s.kind <= 207i64) && (s.kind != DHT) && (s.kind != 200i64) && (s.kind != 204i64)) {
+            if (s.kind > 194i64) { pass (raw jpeg_error(ImgStatus.ErrUnsupportedJpegArithmeticOrLossless)); }
+            if (p.count > 0i64) { pass (raw jpeg_error(ImgStatus.ErrInvalidHeader)); }
+            p = raw read_frame(src, s, p);
+            if (p.status != ImgStatus.Ok) { pass p; }
+        }
+        if (s.whole) {
+            fixed uint8[]:data = src[s.at...(s.at + s.len)];
+            if (s.kind == APP0) { if (raw starts_with(data, 0i64, "JFIF")) { p.jfif = true; } }
+            else if (s.kind == APP1) { if (raw starts_with(data, 0i64, "Exif")) { p.orientation = raw exif_orientation(data); } }
+            else if (s.kind == APP2) { if (raw starts_with(data, 0i64, "ICC_PROFILE")) { p.has_icc = true; } }
+            else if ((s.kind == APP14) && (s.len >= 12i64)) { if (raw starts_with(data, 0i64, "Adobe")) { p.adobe = data[11i64] => int64; } }
+        }
+        pos = s.at + s.len;
+    }
+    if (p.count == 0i64) { p.status = ImgStatus.ErrTruncatedHeader; }
+    pass p;
+};
+
+pub func:jpeg_head = ImageHead(fixed uint8[]:src) never fails {
+    JpegInfo:p = raw jpeg_parse(src);
+    if (p.status != ImgStatus.Ok) { pass (raw bad_head(p.status, ImgFormat.Jpeg)); }
+    ImageHead:h = raw head_of(ImgStatus.Ok, ImgFormat.Jpeg, p.w, p.h, 8i64, p.count, false);
+    h.orientation = p.orientation;
+    if (p.has_icc) { h.color_flags = COLOR_NOT_CONVERTED | COLOR_HAS_ICC; }
+    pass h;
+};
+
+// The profile, which can be spread over up to 255 segments. They have to be in order and complete.
+pub func:jpeg_icc = buffer(fixed uint8[]:src, Budget->:b) never fails {
+    int64:round = 0i64;
+    int64:size = 0i64;
+    buffer:out = buffer_new(0i64);
+    while (round < 2i64) decreases (2i64 - round) {             // first how long it is, then the bytes
+        int64:pos = 2i64;
+        int64:to = 0i64;
+        int64:number = 0i64;
+        int64:total = 0i64;
+        while (pos < src.len) decreases (src.len - pos) {
+            Segment:s = raw next_segment(src, pos);
+            if ((s.kind == 0i64) || (s.kind == SOS) || (!s.whole)) { break; }
+            if ((s.kind == APP2) && (s.len > 14i64)) {
+                if (raw starts_with(src, s.at, "ICC_PROFILE")) {
+                    number = number + 1i64;
+                    total = src[s.at + 13i64] => int64;
+                    if ((src[s.at + 12i64] => int64) != number) { pass buffer_new(0i64); }
+                    int64:n = s.len - 14i64;
+                    if (round == 1i64) {
+                        if (to + n > out.len) { pass buffer_new(0i64); }
+                        drop copy_bytes(out[0i64...out.len], to, src, s.at + 14i64, n);
+                    }
+                    to = to + n;
+                }
+            }
+            pos = s.at + s.len;
+        }
+        if ((number != total) || (to < 128i64) || (to > MAX_ICC)) { pass buffer_new(0i64); }
+        if (round == 0i64) {
+            size = to;
+            if (!(raw charge(b, size))) { pass buffer_new(0i64); }
+            out = buffer_new(size);
+        }
+        round = round + 1i64;
+    }
+    pass out;
+};
+
+// --- Geometry --------------------------------------------------------------
+
+// Everything is laid out in MCUs, the units of an interleaved scan: hmax x vmax blocks.
+#[derive(Copy)]
+pub struct:Layout = {
+    int64:hmax; int64:vmax;
+    int64:mcus_x; int64:mcus_y;
+    int64[4]:cw; int64[4]:ch;               // samples of the component, without what fills up the MCUs
+    int64[4]:bx; int64[4]:by;               // its blocks, with that
+    int64[4]:plane; int64[4]:stride;        // where its window of two rows of MCUs is, and how long a row of it is
+    int64[4]:rows;                          // of the window
+    int64:planes;                           // bytes of all windows
+    int64[4]:coef;                          // where its coefficients are, in blocks
+    int64:blocks;                           // of all components
+    bool:holds_back;                        // the last row waits for the next MCUs, whose first chroma row it needs
+};
+
+func:up = int64(int64:n, int64:by) pure never fails { pass (is (by > 0i64) : ((n + by - 1i64) / by) : n); };
+
+func:larger = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+
+func:largest = int64(int64[4]:v, int64:count) never fails {
+    int64:m = v[0i64];
+    if (count >= 3i64) { m = raw larger(m, raw larger(v[1i64], v[2i64])); }
+    if (count == 4i64) { m = raw larger(m, v[3i64]); }
+    pass m;
+};
+
+// The blocks of an MCU, of all components together.
+func:units_of = int64(JpegInfo:p) never fails {
+    int64:n = p.hs[0i64] * p.vs[0i64];
+    if (p.count >= 3i64) { n = n + p.hs[1i64] * p.vs[1i64] + p.hs[2i64] * p.vs[2i64]; }
+    if (p.count == 4i64) { n = n + p.hs[3i64] * p.vs[3i64]; }
+    pass n;
+};
+
+pub func:lay_out = Layout(JpegInfo:p) never fails {
+    Layout:l = Layout{ hmax: 1i64, vmax: 1i64, mcus_x: 0i64, mcus_y: 0i64, cw: NONE4, ch: NONE4, bx: NONE4, by: NONE4, plane: NONE4, stride: NONE4, rows: NONE4,
+                       planes: 0i64, coef: NONE4, blocks: 0i64, holds_back: false };
+    // Maxima and sums are formulas rather than loops, so that NIKOS knows them as well.
+    l.hmax = raw largest(p.hs, p.count);
+    l.vmax = raw largest(p.vs, p.count);
+    l.mcus_x = raw up(p.w, 8i64 * l.hmax);
+    l.mcus_y = raw up(p.h, 8i64 * l.vmax);
+    l.planes = 128i64 * l.mcus_x * (raw units_of(p));
+    l.blocks = l.mcus_x * l.mcus_y * (raw units_of(p));
+    int64:plane = 0i64;
+    int64:block = 0i64;
+    int64:i = 0i64;
+    while (i < p.count) decreases (p.count - i) {
+        l.cw[i] = raw up(p.w * p.hs[i], l.hmax);
+        l.ch[i] = raw up(p.h * p.vs[i], l.vmax);
+        l.bx[i] = l.mcus_x * p.hs[i];
+        l.by[i] = l.mcus_y * p.vs[i];
+        l.stride[i] = l.bx[i] * 8i64;
+        l.rows[i] = 16i64 * p.vs[i];
+        l.plane[i] = plane;
+        plane = plane + l.stride[i] * l.rows[i];
+        l.coef[i] = block;
+        block = block + l.bx[i] * l.by[i];
+        if ((p.vs[i] * 2i64 == l.vmax) && ((p.hs[i] == l.hmax) || (p.hs[i] * 2i64 == l.hmax))) { l.holds_back = true; }
+        i = i + 1i64;
+    }
+    pass l;
+};
+
+// --- From samples to pixels ------------------------------------------------
+
+// Row y of component i at the size of the image. Where it has half the samples, they are spread with the weights 3 and 1, as
+// libjpeg's "fancy upsampling" does, and otherwise repeated.
+func:spread_row = NIL(fixed uint8[]:planes, Layout:l, JpegInfo:p, int64:i, int64:y, uint8[]:out) never fails {
+    int64:n = l.cw[i];
+    int64:base = l.plane[i];
+    int64:stride = l.stride[i];
+    int64:rows = l.rows[i];
+    if ((rows <= 0i64) || (l.hmax <= 0i64) || (l.vmax <= 0i64)) { pass NIL; }
+    bool:half_x = (p.hs[i] * 2i64 == l.hmax);
+    bool:half_y = (p.vs[i] * 2i64 == l.vmax);
+    bool:full_x = (p.hs[i] == l.hmax);
+    bool:full_y = (p.vs[i] == l.vmax);
+    if (full_x && full_y) { drop copy_bytes(out, 0i64, planes, base + (y % rows) * stride, p.w); pass NIL; }
+    if (half_y && (full_x || (half_x && (n > 2i64)))) {
+        int64:near = y >> 1i64;
+        int64:far = is ((y & 1i64) == 0i64) : (near - 1i64) : (near + 1i64);
+        if (far < 0i64) { far = 0i64; }
+        if (far > l.ch[i] - 1i64) { far = l.ch[i] - 1i64; }
+        fixed uint8[]:a = planes[(base + (near % rows) * stride)...(base + (near % rows) * stride + n)];
+        fixed uint8[]:b = planes[(base + (far % rows) * stride)...(base + (far % rows) * stride + n)];
+        int64:x = 0i64;
+        if (full_x) {
+            int32:round = is ((y & 1i64) == 0i64) : 1i32 : 2i32;
+            while (x < n) decreases (n - x) { out[x] = (((a[x] => int32) *% 3i32 +% (b[x] => int32) +% round) >> 2i32) =>! uint8; x = x + 1i64; }
+            pass NIL;
+        }
+        int32:left = (a[0i64] => int32) *% 3i32 +% (b[0i64] => int32);
+        int32:here = left;
+        while (x < n) decreases (n - x) {
+            int32:right = here;
+            if (x + 1i64 < n) { right = (a[x + 1i64] => int32) *% 3i32 +% (b[x + 1i64] => int32); }
+            out[x * 2i64] = ((here *% 3i32 +% left +% 8i32) >> 4i32) =>! uint8;
+            out[x * 2i64 + 1i64] = ((here *% 3i32 +% right +% 7i32) >> 4i32) =>! uint8;
+            left = here;
+            here = right;
+            x = x + 1i64;
+        }
+        pass NIL;
+    }
+    if (half_x && full_y && (n > 2i64)) {
+        fixed uint8[]:a = planes[(base + (y % rows) * stride)...(base + (y % rows) * stride + n)];
+        int64:x = 0i64;
+        while (x < n) decreases (n - x) {
+            int32:here = a[x] => int32;
+            int32:left = is (x > 0i64) : (a[x - 1i64] => int32) : here;
+            int32:right = is (x + 1i64 < n) : (a[x + 1i64] => int32) : here;
+            out[x * 2i64] = ((here *% 3i32 +% left +% 1i32) >> 2i32) =>! uint8;
+            out[x * 2i64 + 1i64] = ((here *% 3i32 +% right +% 2i32) >> 2i32) =>! uint8;
+            x = x + 1i64;
+        }
+        pass NIL;
+    }
+    int64:row = base + (((y * p.vs[i]) / l.vmax) % rows) * stride;
+    int64:x = 0i64;
+    while (x < p.w) decreases (p.w - x) { out[x] = planes[row + (x * p.hs[i]) / l.hmax]; x = x + 1i64; }
+    pass NIL;
+};
+
+// Whether three components are RGB rather than YCbCr, decided as libjpeg does.
+func:is_rgb = bool(JpegInfo:p) pure never fails {
+    if (p.jfif) { pass false; }
+    if (p.adobe >= 0i64) { pass (p.adobe == 0i64); }
+    pass ((p.id[0i64] == 82i64) && (p.id[1i64] == 71i64) && (p.id[2i64] == 66i64));
+};
+
+// Hands the rows from `from` on to the sink that are complete with `mcu_rows` rows of MCUs in the window. Gives the first that isn't.
+// `lines` has room for four rows of w + 16 samples, and `row` for one of pixels.
+pub func:emit_rows = int64(fixed uint8[]:planes, Layout:l, JpegInfo:p, int64:from, int64:mcu_rows, uint8[]:lines, uint8[]:row, RowSink->:k) never fails {
+    int64:stop = mcu_rows * 8i64 * l.vmax;
+    if (l.holds_back) { stop = stop - 1i64; }
+    if ((mcu_rows >= l.mcus_y) || (stop > p.h)) { stop = p.h; }
+    int64:n = p.w + 16i64;
+    int64:w = p.w;
+    int64:y = from;
+    while (y < stop) decreases (stop - y) {
+        int64:i = 0i64;
+        while (i < p.count) decreases (p.count - i) { drop spread_row(planes, l, p, i, y, lines[(i * n)...(i * n + n)]); i = i + 1i64; }
+        if (p.count == 1i64) {
+            int64:x = 0i64;
+            while (x < w) decreases (w - x) { drop store_le32(row, x * 4i64, (lines[x] => uint32) *% 65793u32 | 4278190080u32); x = x + 1i64; }
+        } else if (p.count == 4i64) {
+            drop cmyk_row(row, lines[0i64...n], lines[n...(2i64 * n)], lines[(2i64 * n)...(3i64 * n)], lines[(3i64 * n)...(4i64 * n)], w, p.adobe == 2i64, p.adobe >= 0i64);
+        } else if (raw is_rgb(p)) {
+            int64:x = 0i64;
+            while (x < w) decreases (w - x) {
+                drop store_le32(row, x * 4i64, (lines[x] => uint32) | ((lines[n + x] => uint32) << 8u32) | ((lines[2i64 * n + x] => uint32) << 16u32) | 4278190080u32);
+                x = x + 1i64;
+            }
+        } else {
+            drop ycbcr_row(row, lines[0i64...n], lines[n...(2i64 * n)], lines[(2i64 * n)...(3i64 * n)], w);
+        }
+        drop sink_row8(k, y, row);
+        y = y + 1i64;
+    }
+    pass (is (stop > from) : stop : from);
+};
+
+// --- Scans -----------------------------------------------------------------
+
+// One scan as its SOS segment has it.
+#[derive(Copy)]
+pub struct:Scan = {
+    ImgStatus:status;
+    int64:count;
+    int64[4]:part;                          // which components, as numbers into JpegInfo
+    int64[4]:dc; int64[4]:ac;               // their tables, as numbers into all eight
+    int64:first; int64:last;                // the coefficients
+    int64:high; int64:low;                  // successive approximation
+};
+
+pub func:read_scan = Scan(fixed uint8[]:src, Segment:s, JpegInfo:p) never fails {
+    Scan:n = Scan{ status: ImgStatus.Ok, count: 0i64, part: NONE4, dc: NONE4, ac: NONE4, first: 0i64, last: 63i64, high: 0i64, low: 0i64 };
+    Scan:bad = n;
+    bad.status = ImgStatus.ErrInvalidHeader;
+    Cursor:c = raw cursor_at(s.at);
+    n.count = raw u8(@c, src);
+    if (!s.whole) { bad.status = ImgStatus.ErrTruncatedData; pass bad; }
+    if ((n.count < 1i64) || (n.count > p.count) || (s.len != 4i64 + 2i64 * n.count)) { pass bad; }
+    int64:units = 0i64;
+    int64:i = 0i64;
+    while (i < n.count) decreases (n.count - i) {
+        int64:id = raw u8(@c, src);
+        int64:tables = raw u8(@c, src);
+        int64:found = -1i64;
+        int64:j = 0i64;
+        while (j < p.count) decreases (p.count - j) { if ((p.id[j] == id) && (found < 0i64)) { found = j; } j = j + 1i64; }
+        if ((found < 0i64) || ((tables >> 4i64) > 3i64) || ((tables & 15i64) > 3i64)) { pass bad; }
+        j = 0i64;
+        while (j < i) decreases (i - j) { if (n.part[j] == found) { pass bad; } j = j + 1i64; }
+        n.part[i] = found;
+        n.dc[i] = tables >> 4i64;
+        n.ac[i] = 4i64 + (tables & 15i64);
+        units = units + p.hs[found] * p.vs[found];
+        i = i + 1i64;
+    }
+    if ((n.count > 1i64) && (units > 10i64)) { pass bad; }              // T.81, B.2.3
+    if (p.progressive) {
+        n.first = raw u8(@c, src);
+        n.last = raw u8(@c, src);
+        int64:steps = raw u8(@c, src);
+        n.high = steps >> 4i64;
+        n.low = steps & 15i64;
+        if ((n.first > n.last) || (n.last > 63i64) || (n.high > 13i64) || (n.low > 13i64)) { pass bad; }
+        if ((n.first == 0i64) && (n.last != 0i64)) { pass bad; }        // DC goes alone
+        if ((n.first > 0i64) && (n.count != 1i64)) { pass bad; }
+        if ((n.high != 0i64) && (n.high - n.low != 1i64)) { pass bad; }
+    }
+    pass n;
+};
+
+// Where the decoder is in a scan.
+#[derive(Copy)]
+pub struct:Progress = {
+    BitStream:bits;
+    int64[4]:dc;                            // the last DC value of each component
+    int64:runs;                             // blocks that are over before they begin (progressive)
+    int64:interval; int64:left;             // of restarts
+    bool:lost;                              // the data makes no sense, or has ended: until the next restart nothing changes
+    bool:damaged;                           // that was so at least once
+};
+
+func:as_i16 = int64(int64:v) pure never fails { pass ((v << 48i64) >> 48i64); };
+
+// A block of a sequential scan, dequantized. Gives the number of its last coefficient that isn't 0, or -1 when the bits are no code.
+pub func:block_whole = int64(Progress->:s, fixed uint8[]:src, int64:i, fixed uint32[]:dc, fixed uint32[]:ac, fixed int32[]:q, int32[]:b) never fails {
+    int64:n = raw next_symbol(@s.bits, src, dc);
+    if ((n < 0i64) || (n > 15i64)) { pass -1i64; }
+    int64:v = raw as_i16(s.dc[i] +% (raw extend(raw take(@s.bits, n), n)));
+    s.dc[i] = v;
+    b[0i64] = (v *% (q[0i64] => int64)) =>! int32;
+    int64:last = 0i64;
+    int64:k = 1i64;
+    while (k < 64i64) decreases (64i64 - k) {
+        int64:rs = raw next_symbol(@s.bits, src, ac);
+        if (rs < 0i64) { pass -1i64; }
+        int64:size = rs & 15i64;
+        int64:zeros = rs >> 4i64;
+        if (size == 0i64) {
+            if (zeros != 15i64) { break; }
+            k = k + 16i64;
+        } else {
+            k = k + zeros;
+            if (k > 63i64) { pass -1i64; }
+            b[NATURAL[k]] = ((raw extend(raw take(@s.bits, size), size)) *% (q[k] => int64)) =>! int32;
+            last = k;
+            k = k + 1i64;
+        }
+    }
+    pass last;
+};
+
+func:get_i16 = int64(fixed uint8[]:c, int64:at) never fails { pass (raw as_i16((c[at] => int64) | ((c[at + 1i64] => int64) << 8i64))); };
+
+func:put_i16 = NIL(uint8[]:c, int64:at, int64:v) never fails {
+    c[at] = (v & 255i64) =>! uint8;
+    c[at + 1i64] = ((v >> 8i64) & 255i64) =>! uint8;
+    pass NIL;
+};
+
+func:one_bit = bool(Progress->:s, fixed uint8[]:src) never fails {
+    drop refill(@s.bits, src);
+    pass ((raw take(@s.bits, 1i64)) == 1i64);
+};
+
+// Sharpens a coefficient that is known already by one bit.
+func:sharpen = NIL(Progress->:s, fixed uint8[]:src, uint8[]:c, int64:at, int64:v, int64:step) never fails {
+    if (raw one_bit(s, src)) { if ((v & step) == 0i64) { drop put_i16(c, at, is (v >= 0i64) : (v +% step) : (v -% step)); } }
+    pass NIL;
+};
+
+// The first part of a block's coefficients in a progressive scan, or one more bit of all that are there. `c` has the 64 of the block as
+// 16-bit numbers, in natural order and not dequantized. False when the bits are no code.
+pub func:block_part = bool(Progress->:s, fixed uint8[]:src, Scan:n, int64:i, fixed uint32[]:t, uint8[]:c) never fails {
+    int64:step = 1i64 << (n.low & 15i64);
+    if (n.first == 0i64) {
+        if (n.high > 0i64) {
+            if (raw one_bit(s, src)) { drop put_i16(c, 0i64, (raw get_i16(c, 0i64)) | step); }
+            pass true;
+        }
+        int64:size = raw next_symbol(@s.bits, src, t);
+        if ((size < 0i64) || (size > 15i64)) { pass false; }
+        int64:v = raw as_i16(s.dc[i] +% (raw extend(raw take(@s.bits, size), size)));
+        s.dc[i] = v;
+        drop put_i16(c, 0i64, v *% step);
+        pass true;
+    }
+    int64:k = n.first;
+    if ((n.high == 0i64) && (s.runs > 0i64)) { s.runs = s.runs - 1i64; pass true; }
+    while ((k <= n.last) && (s.runs == 0i64)) decreases (n.last - k + 1i64) {
+        int64:rs = raw next_symbol(@s.bits, src, t);
+        if (rs < 0i64) { pass false; }
+        int64:size = rs & 15i64;
+        int64:zeros = rs >> 4i64;
+        if ((size == 0i64) && (zeros < 15i64)) {
+            // This block and more after it are over. The bits of `take` come from the same refill.
+            s.runs = (1i64 << zeros) + (raw take(@s.bits, zeros));
+            break;
+        }
+        if (n.high == 0i64) {
+            k = k + zeros;
+            if (size > 0i64) {
+                if (k > 63i64) { pass false; }
+                drop put_i16(c, NATURAL[k] * 2i64, (raw extend(raw take(@s.bits, size), size)) *% step);
+            }
+            k = k + 1i64;
+        } else {
+            int64:fresh = 0i64;
+            if (size > 0i64) { fresh = is ((raw take(@s.bits, 1i64)) == 1i64) : step : (0i64 - step); }
+            // Pass over `zeros` coefficients that are still 0. Those in between that aren't get their bit.
+            while (k <= n.last) decreases (n.last - k + 1i64) {
+                int64:at = NATURAL[k & 63i64] * 2i64;
+                int64:v = raw get_i16(c, at);
+                if (v != 0i64) { drop sharpen(s, src, c, at, v, step); }
+                else {
+                    if (zeros == 0i64) { break; }
+                    zeros = zeros - 1i64;
+                }
+                k = k + 1i64;
+            }
+            if ((fresh != 0i64) && (k <= n.last)) { drop put_i16(c, NATURAL[k & 63i64] * 2i64, fresh); }
+            k = k + 1i64;
+        }
+    }
+    if (s.runs > 0i64) {
+        while ((k <= n.last) && (n.high > 0i64)) decreases (n.last - k + 1i64) {
+            int64:at = NATURAL[k & 63i64] * 2i64;
+            int64:v = raw get_i16(c, at);
+            if (v != 0i64) { drop sharpen(s, src, c, at, v, step); }
+            k = k + 1i64;
+        }
+        s.runs = s.runs - 1i64;
+    }
+    pass true;
+};
+
+// Before each MCU: at the end of a restart interval go to the next marker. Any RSTn is taken for the one that is due.
+func:before_mcu = NIL(Progress->:s, fixed uint8[]:src) never fails {
+    if (s.interval > 0i64) {
+        if (s.left == 0i64) {
+            Segment:m = raw next_segment(src, s.bits.at);
+            s.dc = NONE4;
+            s.runs = 0i64;
+            s.left = s.interval;
+            if ((m.kind >= 208i64) && (m.kind <= 215i64)) {
+                s.bits = raw bits_from(m.at);
+                s.lost = false;
+            } else { s.lost = true; s.damaged = true; }
+        }
+        s.left = s.left - 1i64;
+    }
+    pass NIL;
+};
+
+func:give_up = NIL(Progress->:s) never fails { s.lost = true; s.damaged = true; pass NIL; };
+
+// A whole image in one sequential scan. Each row of MCUs goes through the transform into the window, and from there to the sink.
+func:scan_whole = NIL(fixed uint8[]:src, JpegInfo:p, Layout:l, Scan:n, Progress->:s, fixed uint32[]:huff, fixed int32[]:quant, int32[]:b, uint8[]:planes,
+                      uint8[]:lines, uint8[]:row, RowSink->:k) never fails {
+    int64:done = 0i64;
+    int64:my = 0i64;
+    while (my < l.mcus_y) decreases (l.mcus_y - my) {
+        int64:mx = 0i64;
+        while (mx < l.mcus_x) decreases (l.mcus_x - mx) {
+            drop before_mcu(s, src);
+            int64:j = 0i64;
+            while (j < n.count) decreases (n.count - j) {
+                int64:i = n.part[j];
+                int64:dc = n.dc[j] * HUFF_WORDS;
+                int64:ac = n.ac[j] * HUFF_WORDS;
+                int64:q = p.tq[i] * 64i64;
+                int64:hs = p.hs[i];
+                int64:units = hs * p.vs[i];
+                int64:h = 0i64;
+                int64:v = 0i64;
+                int64:u = 0i64;
+                while (u < units) decreases (units - u) {
+                    int64:last = 0i64;
+                    if (!s.lost) {
+                        last = raw block_whole(s, src, i, huff[dc...(dc + HUFF_WORDS)], huff[ac...(ac + HUFF_WORDS)], quant[q...(q + 64i64)], b);
+                        if ((last < 0i64) || (raw ran_out(@s.bits))) { drop give_up(s); }
+                    }
+                    if (s.lost) {
+                        // Goes on with the last DC value alone
+                        int64:z = 1i64;
+                        while (z < 64i64) decreases (64i64 - z) { b[z] = 0i32; z = z + 1i64; }
+                        b[0i64] = (s.dc[i] *% (quant[q] => int64)) =>! int32;
+                        last = 0i64;
+                    }
+                    int64:y = (my & 1i64) * 8i64 * p.vs[i] + v * 8i64;
+                    drop idct_block(b, last, planes, l.plane[i] + y * l.stride[i] + (mx * hs + h) * 8i64, l.stride[i]);
+                    h = h + 1i64;
+                    if (h == hs) { h = 0i64; v = v + 1i64; }
+                    u = u + 1i64;
+                }
+                j = j + 1i64;
+            }
+            mx = mx + 1i64;
+        }
+        my = my + 1i64;
+        done = raw emit_rows(planes, l, p, done, my, lines, row, k);
+    }
+    pass NIL;
+};
+
+// One of several scans. Its coefficients go into `coefs`, 128 bytes a block.
+func:scan_part = NIL(fixed uint8[]:src, JpegInfo:p, Layout:l, Scan:n, Progress->:s, fixed uint32[]:huff, fixed int32[]:ones, int32[]:b, uint8[]:coefs) never fails {
+    // A scan of one component has no MCUs but goes through its blocks row by row, without those that fill up the MCUs.
+    bool:alone = n.count == 1i64;
+    int64:first = n.part[0i64];
+    int64:across = is (alone) : (raw up(l.cw[first], 8i64)) : l.mcus_x;
+    int64:down = is (alone) : (raw up(l.ch[first], 8i64)) : l.mcus_y;
+    int64:my = 0i64;
+    while (my < down) decreases (down - my) {
+        int64:mx = 0i64;
+        while (mx < across) decreases (across - mx) {
+            drop before_mcu(s, src);
+            int64:j = 0i64;
+            while ((j < n.count) && (!s.lost)) decreases (n.count - j) {
+                int64:i = n.part[j];
+                int64:hs = is (alone) : 1i64 : p.hs[i];
+                int64:vs = is (alone) : 1i64 : p.vs[i];
+                int64:dc = n.dc[j] * HUFF_WORDS;
+                int64:ac = n.ac[j] * HUFF_WORDS;
+                int64:units = hs * vs;
+                int64:h = 0i64;
+                int64:v = 0i64;
+                int64:u = 0i64;
+                while ((u < units) && (!s.lost)) decreases (units - u) {
+                    int64:block = l.coef[i] + (my * vs + v) * l.bx[i] + mx * hs + h;
+                    int64:at = block * 128i64;
+                    bool:good = true;
+                    if (p.progressive) {
+                        int64:t = is (n.first == 0i64) : dc : ac;
+                        good = raw block_part(s, src, n, i, huff[t...(t + HUFF_WORDS)], coefs[at...(at + 128i64)]);
+                    } else {
+                        good = (raw block_whole(s, src, i, huff[dc...(dc + HUFF_WORDS)], huff[ac...(ac + HUFF_WORDS)], ones, b)) >= 0i64;
+                        int64:z = 0i64;
+                        while (z < 64i64) decreases (64i64 - z) { drop put_i16(coefs, at + z * 2i64, b[z] => int64); b[z] = 0i32; z = z + 1i64; }
+                    }
+                    if ((!good) || (raw ran_out(@s.bits))) { drop give_up(s); }
+                    h = h + 1i64;
+                    if (h == hs) { h = 0i64; v = v + 1i64; }
+                    u = u + 1i64;
+                }
+                j = j + 1i64;
+            }
+            mx = mx + 1i64;
+        }
+        my = my + 1i64;
+    }
+    pass NIL;
+};
+
+// All coefficients are there: transforms them a row of MCUs at a time.
+func:finish_parts = NIL(JpegInfo:p, Layout:l, fixed uint8[]:coefs, fixed int32[]:quant, int32[]:b, uint8[]:planes, uint8[]:lines, uint8[]:row, RowSink->:k) never fails {
+    int64:done = 0i64;
+    int64:my = 0i64;
+    while (my < l.mcus_y) decreases (l.mcus_y - my) {
+        int64:i = 0i64;
+        while (i < p.count) decreases (p.count - i) {
+            int64:q = p.tq[i] * 64i64;
+            int64:cells = l.bx[i] * p.vs[i];
+            int64:h = 0i64;
+            int64:v = 0i64;
+            int64:u = 0i64;
+            while (u < cells) decreases (cells - u) {
+                int64:from = (l.coef[i] + my * cells + u) * 128i64;
+                int64:last = 0i64;
+                int64:z = 0i64;
+                while (z < 64i64) decreases (64i64 - z) {
+                    int64:at = NATURAL[z];
+                    int64:c = raw get_i16(coefs, from + at * 2i64);
+                    b[at] = (c *% (quant[q + z] => int64)) =>! int32;
+                    if (c != 0i64) { last = z; }
+                    z = z + 1i64;
+                }
+                int64:y = (my & 1i64) * 8i64 * p.vs[i] + v * 8i64;
+                drop idct_block(b, last, planes, l.plane[i] + y * l.stride[i] + h * 8i64, l.stride[i]);
+                h = h + 1i64;
+                if (h == l.bx[i]) { h = 0i64; v = v + 1i64; }
+                u = u + 1i64;
+            }
+            i = i + 1i64;
+        }
+        my = my + 1i64;
+        done = raw emit_rows(planes, l, p, done, my, lines, row, k);
+    }
+    pass NIL;
+};
+
+// --- Tables ----------------------------------------------------------------
+
+// DQT: tables of 64 numbers in the order of the zigzag, of 8 or 16 bits. `have` has a bit for each table that is there.
+pub func:read_quant = ImgStatus(fixed uint8[]:data, int32[]:quant, int64->:have) never fails {
+    Cursor:c = raw cursor_at(0i64);
+    while (c.pos < data.len) decreases (data.len - c.pos) {
+        int64:head = raw u8(@c, data);
+        int64:id = head & 15i64;
+        if ((id > 3i64) || (head > 31i64)) { pass ImgStatus.ErrInvalidQuantTable; }
+        int64:i = 0i64;
+        while (i < 64i64) decreases (64i64 - i) {
+            int64:v = is (head > 15i64) : (raw be16(@c, data)) : (raw u8(@c, data));
+            if (v == 0i64) { pass ImgStatus.ErrInvalidQuantTable; }
+            quant[id * 64i64 + i] = v =>! int32;
+            i = i + 1i64;
+        }
+        <-have = (<-have) | (1i64 << id);
+    }
+    pass ImgStatus.Ok;
+};
+
+pub func:read_huffman = ImgStatus(fixed uint8[]:data, uint32[]:huff) never fails {
+    int64:at = 0i64;
+    while (at < data.len) decreases (data.len - at) {
+        int64:head = data[at] => int64;
+        int64:id = head & 15i64;
+        if ((id > 3i64) || (head > 31i64) || (data.len - at < 17i64)) { pass ImgStatus.ErrInvalidHuffmanTable; }
+        int64:symbols = 0i64;
+        int64:i = 1i64;
+        while (i <= 16i64) decreases (16i64 - i) { symbols = symbols + (data[at + i] => int64); i = i + 1i64; }
+        if (symbols > data.len - at - 17i64) { pass ImgStatus.ErrInvalidHuffmanTable; }
+        int64:t = ((head >> 4i64) * 4i64 + id) * HUFF_WORDS;
+        ImgStatus:s = raw huff_build(huff[t...(t + HUFF_WORDS)], data[(at + 1i64)...(at + 17i64 + symbols)]);
+        if (s != ImgStatus.Ok) { pass s; }
+        at = at + 17i64 + symbols;
+    }
+    pass ImgStatus.Ok;
+};
+
+// Goes through all segments after the frame header. Without room for coefficients the first scan has the whole image, and nothing after
+// it counts. With `coefs`, 128 bytes for each block, all scans add to them, and the image is made at the end.
+func:read_segments = ImgStatus(fixed uint8[]:src, JpegInfo:p, Layout:l, uint8[]:coefs, uint8[]:planes, uint8[]:lines, uint8[]:row, RowSink->:k, Budget->:b) never fails {
+    List<uint32>:huff = raw filled(HUFF_WORDS * HUFF_TABLES, 0u32);
+    List<int32>:quant = raw filled(256i64, 1i32);
+    List<int32>:ones = raw filled(64i64, 1i32);
+    List<int32>:block = raw filled(64i64, 0i32);
+    drop huff_defaults(huff[0i64...(HUFF_WORDS * HUFF_TABLES)]);
+
+    Progress:s = Progress{ bits: raw bits_from(0i64), dc: NONE4, runs: 0i64, interval: 0i64, left: 0i64, lost: false, damaged: false };
+    int64:have = 0i64;                          // a bit for each quantization table
+    int64:seen = 0i64;                          // and for each component that has had a scan
+    int64:scans = 0i64;
+    bool:ended = false;                         // there may be scans missing that would make it sharper
+    int64:pos = 2i64;
+    while ((pos < src.len) && (!ended)) decreases (src.len - pos) {
+        Segment:m = raw next_segment(src, pos);
+        if (m.kind == 0i64) { break; }
+        if (m.kind == EOI) { ended = true; break; }
+        pos = m.at + m.len;
+        if (!m.whole) { break; }
+        fixed uint8[]:data = src[m.at...(m.at + m.len)];
+        ImgStatus:st = ImgStatus.Ok;
+        if (m.kind == DQT) { st = raw read_quant(data, quant[0i64...256i64], @have); }
+        else if (m.kind == DHT) { st = raw read_huffman(data, huff[0i64...(HUFF_WORDS * HUFF_TABLES)]); }
+        else if (m.kind == DRI) { if (m.len == 2i64) { s.interval = (data[0i64] => int64) * 256i64 + (data[1i64] => int64); } }
+        else if (m.kind == SOS) {
+            Scan:n = raw read_scan(src, m, p);
+            if (n.status != ImgStatus.Ok) { pass n.status; }
+            scans = scans + 1i64;
+            if (scans > MAX_SCANS) { pass ImgStatus.ErrTooManyScans; }
+            if (!(raw spend(b, l.blocks * 16i64))) { pass ImgStatus.ErrTickBudgetExceeded; }
+            int64:i = 0i64;
+            while (i < n.count) decreases (n.count - i) { seen = seen | (1i64 << n.part[i]); i = i + 1i64; }
+            s.bits = raw bits_from(pos);
+            s.dc = NONE4;
+            s.runs = 0i64;
+            s.left = s.interval;
+            s.lost = false;
+            if (coefs.len == 0i64) {
+                if (!(raw has_tables(p, have))) { pass ImgStatus.ErrInvalidQuantTable; }
+                drop scan_whole(src, p, l, n, @s, huff[0i64...(HUFF_WORDS * HUFF_TABLES)], quant[0i64...256i64], block[0i64...64i64], planes, lines, row, k);
+                ended = true;
+            } else {
+                drop scan_part(src, p, l, n, @s, huff[0i64...(HUFF_WORDS * HUFF_TABLES)], ones[0i64...64i64], block[0i64...64i64], coefs);
+                pos = s.bits.at;
+            }
+        }
+        if (st != ImgStatus.Ok) { pass st; }
+    }
+    if (scans == 0i64) { pass ImgStatus.ErrTruncatedData; }
+    if (coefs.len > 0i64) {
+        if (!(raw has_tables(p, have))) { pass ImgStatus.ErrInvalidQuantTable; }
+        drop finish_parts(p, l, coefs, quant[0i64...256i64], block[0i64...64i64], planes, lines, row, k);
+    }
+    if (s.damaged || (!ended) || (seen != (1i64 << p.count) - 1i64)) { k.warnings = k.warnings | WARN_MISSING_DATA; }
+    pass ImgStatus.Ok;
+};
+
+func:has_tables = bool(JpegInfo:p, int64:have) never fails {
+    int64:i = 0i64;
+    while (i < p.count) decreases (p.count - i) { if (((have >> p.tq[i]) & 1i64) == 0i64) { pass false; } i = i + 1i64; }
+    pass true;
+};
+
+// The image that `p` describes, for a sink of its size.
+pub func:jpeg_pixels = ImgStatus(fixed uint8[]:src, JpegInfo:p, RowSink->:k, Budget->:b) never fails {
+    if (p.scan == 0i64) { pass ImgStatus.ErrTruncatedData; }
+    Layout:l = raw lay_out(p);
+    int64:lines_len = 4i64 * (p.w + 16i64);
+    int64:row_len = p.w * 4i64;
+    int64:cost = l.planes + lines_len + row_len + 4i64 * HUFF_WORDS * HUFF_TABLES + 2048i64;
+    if (!(raw charge(b, cost))) { pass ImgStatus.ErrQuotaExceeded; }
+    buffer:planes = buffer_new(l.planes);
+    buffer:lines = buffer_new(lines_len);
+    buffer:row = buffer_new(row_len);
+    Scan:first = raw read_scan(src, raw next_segment(src, p.scan), p);
+    if (first.status != ImgStatus.Ok) { pass first.status; }
+    ImgStatus:st = ImgStatus.Ok;
+    if ((!p.progressive) && (first.count == p.count)) {
+        buffer:none = buffer_new(1i64);
+        st = raw read_segments(src, p, l, none[0i64...0i64], planes[0i64...l.planes], lines[0i64...lines_len], row[0i64...row_len], k, b);
+    } else {
+        int64:room = l.blocks * 128i64;
+        if (!(raw charge(b, room))) { pass ImgStatus.ErrQuotaExceeded; }
+        buffer:coefs = buffer_new(room);
+        st = raw read_segments(src, p, l, coefs[0i64...room], planes[0i64...l.planes], lines[0i64...lines_len], row[0i64...row_len], k, b);
+        drop refund(b, room);
+    }
+    drop refund(b, cost);
+    pass st;
+};
+
+pub func:jpeg_decode = ImgStatus(fixed uint8[]:src, RowSink->:k, Budget->:b) never fails {
+    JpegInfo:p = raw jpeg_parse(src);
+    if (p.status != ImgStatus.Ok) { pass p.status; }
+    if ((k.w != p.w) || (k.h != p.h)) { pass ImgStatus.ErrInvalidArgument; }
+    pass (raw jpeg_pixels(src, p, k, b));
+};
