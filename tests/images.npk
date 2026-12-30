@@ -4,6 +4,8 @@ mod:images;
 //   decode FORMAT: out format, reduction, whether to turn it upright, the quota in bytes (0 = the default), the icon's size
 //   encode FORMAT: pixel format, width, height, an option of the encoder. The bytes are rows without gaps
 //   resample FILTER: pixel format, out format, width, height, new width, new height. With the filter "Mip" the new width is the level
+//   strike: kind, whether the limits are those of icons
+//   into FORMAT: out format, the length of the first file. The second is decoded into the image of the first, and the answer has its status
 //   import: pixel format, out format, width, height, gap between rows
 // An image is answered as status, width, height, warnings with the hotspot above them, and rows without gaps.
 use "../src/api/npkimg_api.npk".*;
@@ -83,6 +85,29 @@ func:encode = NIL(ImgSession->:s, ImgFormat:f, int64[6]:n, fixed uint8[]:src) ne
     }
     drop answer(e.status =>! int64, most, 0i64, 0i64, out[0i64...e.bytes_written]);
     drop image_release(s, r.image);
+    pass NIL;
+};
+
+func:strike = NIL(ImgSession->:s, int64[6]:n, fixed uint8[]:src) never fails {
+    StrikeKind:kind = is (n[0i64] == 0i64) : StrikeKind.Png : (is (n[0i64] == 1i64) : StrikeKind.Jpeg : StrikeKind.Tiff);
+    int64:before = s.held;
+    DecodeResult:r = raw decode_font_bitmap_strike(s, kind, src, is (n[1i64] == 1i64) : ICON_IMAGE_LIMITS : DEFAULT_GUI_IMAGE_LIMITS);
+    if ((r.status != ImgStatus.Ok) && (s.held != before)) { drop say(STDERR, "a refused strike left something behind"); }
+    drop show(s, r);
+    drop image_release(s, r.image);
+    pass NIL;
+};
+
+func:into = NIL(ImgSession->:s, ImgFormat:f, int64[6]:n, fixed uint8[]:src) never fails {
+    DecodeOptions:opt = DecodeOptions{ out_format: PIXELS[n[0i64]], apply_orientation: true, reduce_log2: 0i32, icon_target_px: 0i32 };
+    ImageLimits:lim = DEFAULT_GUI_IMAGE_LIMITS;
+    DecodeResult:a = raw decode_some(s, f, src[0i64...n[1i64]], lim, opt);
+    int64:before = s.held;
+    if (n[2i64] > 0i64) { opt.out_format = PIXELS[n[2i64]]; }
+    DecodeResult:b = raw decode_into(s, a.image, f, src[n[1i64]...src.len], lim, opt);
+    if (s.held > before) { drop say(STDERR, "the second image took more memory"); }
+    drop show(s, b);
+    drop image_release(s, a.image);
     pass NIL;
 };
 
@@ -171,6 +196,8 @@ func:main = int32(cstring[]:argv) {
         else if (string_equals(what, "encode")) { drop encode(@s, f, c.n, src); }
         else if (string_equals(what, "anim"))   { drop play(@s, c.n, src); }
         else if (string_equals(what, "probe"))  { drop probe(src); }
+        else if (string_equals(what, "strike")) { drop strike(@s, c.n, src); }
+        else if (string_equals(what, "into"))   { drop into(@s, f, c.n, src); }
         else if (string_equals(what, "resample")) { drop scale(@s, raw arg(argv, 2i64), c.n, src); }
         else {
             PixelFormat:from = PIXELS[c.n[0i64]];

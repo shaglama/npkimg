@@ -38,28 +38,41 @@ func:shift_of = int64(int64:reduce_log2) pure never fails {
     pass (is (reduce_log2 < 0i64) : 0i64 : (is (reduce_log2 > MAX_SHIFT) : MAX_SHIFT : reduce_log2));
 };
 
-// The bytes that sink_open allocates for rows of w x h pixels, a size that check_dims has seen. Charge them first.
-pub func:sink_cost = int64(int64:w, int64:h, PixelFormat:format, int64:reduce_log2, int64:turn) never fails {
+// What becomes of w x h pixels, a size that check_dims has seen.
+#[derive(Copy)]
+pub struct:Outcome = { int64:w; int64:h; int64:bytes; };
+
+pub func:sink_outcome = Outcome(int64:w, int64:h, PixelFormat:format, int64:reduce_log2, int64:turn) never fails {
     int64:shift = raw shift_of(reduce_log2);
     int64:sw = raw small(w, shift);
     int64:sh = raw small(h, shift);
-    int64:pixels = is (turn >= 5i64) : ((raw stride_of(sh, format)) * sw) : ((raw stride_of(sw, format)) * sh);
-    pass (pixels + w * 4i64 + sw * (16i64 + (raw bytes_per_pixel(format))));
+    bool:swap = turn >= 5i64 && turn <= 8i64;
+    int64:ow = is (swap) : sh : sw;
+    int64:oh = is (swap) : sw : sh;
+    pass Outcome{ w: ow, h: oh, bytes: (raw stride_of(ow, format)) * oh };
 };
 
-// `turn` is the Exif orientation to undo, or 1 to leave the image as it is.
-pub func:sink_open = RowSink(int64:w, int64:h, PixelFormat:format, int64:reduce_log2, int64:turn, ColorMove:color) never fails {
+// The bytes that sink_open allocates. Charge them first. sink_over needs as many without those of the outcome.
+pub func:sink_cost = int64(int64:w, int64:h, PixelFormat:format, int64:reduce_log2, int64:turn) never fails {
+    int64:sw = raw small(w, raw shift_of(reduce_log2));
+    pass ((raw sink_outcome(w, h, format, reduce_log2, turn)).bytes + w * 4i64 + sw * (16i64 + (raw bytes_per_pixel(format))));
+};
+
+// `turn` is the Exif orientation to undo, or 1 to leave the image as it is. `out` is where the pixels go: sink_outcome says how many bytes
+// they take. Of an image that comes without some of its rows, these stay as they were.
+pub func:sink_over = RowSink(int64:w, int64:h, PixelFormat:format, int64:reduce_log2, int64:turn, ColorMove:color, move buffer:out) never fails {
     int64:shift = raw shift_of(reduce_log2);
-    int64:t = is ((turn < 1i64) || (turn > 8i64)) : 1i64 : turn;
     int64:sw = raw small(w, shift);
-    int64:sh = raw small(h, shift);
-    int64:ow = is (t >= 5i64) : sh : sw;
-    int64:oh = is (t >= 5i64) : sw : sh;
-    int64:stride = raw stride_of(ow, format);
+    Outcome:o = raw sink_outcome(w, h, format, reduce_log2, turn);
     pass RowSink{
-        w: w, h: h, warnings: 0u32, color: color, shift: shift, turn: t, format: format, small_w: sw, small_h: sh, out_w: ow, out_h: oh,
-        stride: stride, block: -1i64, block_rows: 0i64, out: buffer_new(stride * oh), narrow: buffer_new(w * 4i64),
-        line: buffer_new(sw * (raw bytes_per_pixel(format))), sums: buffer_new(is (shift > 0i64) : (sw * 16i64) : 0i64) };
+        w: w, h: h, warnings: 0u32, color: color, shift: shift, turn: (is ((turn < 1i64) || (turn > 8i64)) : 1i64 : turn), format: format,
+        small_w: sw, small_h: raw small(h, shift), out_w: o.w, out_h: o.h, stride: raw stride_of(o.w, format), block: -1i64, block_rows: 0i64,
+        out: move(out), narrow: buffer_new(w * 4i64), line: buffer_new(sw * (raw bytes_per_pixel(format))),
+        sums: buffer_new(is (shift > 0i64) : (sw * 16i64) : 0i64) };
+};
+
+pub func:sink_open = RowSink(int64:w, int64:h, PixelFormat:format, int64:reduce_log2, int64:turn, ColorMove:color) never fails {
+    pass (raw sink_over(w, h, format, reduce_log2, turn, color, buffer_new((raw sink_outcome(w, h, format, reduce_log2, turn)).bytes)));
 };
 
 // Where the first pixel of row y of a w x h image goes when `turn`, an Exif orientation, is undone, and how far the next one is from it.

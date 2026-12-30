@@ -146,6 +146,25 @@ pub func:image_release = NIL(ImgSession->:s, ImageId:id) never fails {
     pass NIL;
 };
 
+// Lends out the pixels of slot i, which image_slot has found. Until session_put the image has none. The account doesn't change.
+pub func:session_take = buffer(ImgSession->:s, int64:i) never fails {
+    drop list_push(@s.pixels, buffer_new(0i64));
+    pass (raw list_swap_remove(@s.pixels, i));
+};
+
+// Gives them back, or others of the same length. The profile that the image had is dropped.
+pub func:session_put = NIL(ImgSession->:s, int64:i, ImageSurface:info, move buffer:pixels) never fails {
+    ImageSlot:slot = s.images[i];
+    ImageId:id = slot.info.id;
+    slot.info = info;
+    slot.info.id = id;
+    s.images[i] = slot;
+    s.held = s.held - s.icc[i].len;
+    s.icc[i] = buffer_new(0i64);
+    s.pixels[i] = move(pixels);
+    pass NIL;
+};
+
 // Without an image it has no size, and its id is NO_IMAGE.
 pub func:image_surface = ImageSurface(ImgSession->:s, ImageId:id) never fails {
     pass s.images[raw image_slot(s, id)].info;

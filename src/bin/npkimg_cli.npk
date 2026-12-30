@@ -1,0 +1,335 @@
+mod:npkimg_cli;
+
+// npkimg on the command line. Each command gives a message, empty when all went well. Only main exits.
+use "../api/npkimg_api.npk".*;
+use "../contracts/compress_port.npk".{CRC32_INIT, crc32_update};
+use "./files.npk".*;
+
+fixed int64:LARGE = 4294967296i64;       // 4 GiB: whoever calls this wants to see the picture
+
+func:limits = ImageLimits() pure never fails {
+    pass ImageLimits{ max_width: 262144i64, max_height: 262144i64, max_pixels: 1073741824i64, max_alloc_bytes: LARGE, max_anim_frames: 1048576i64,
+                      max_ticks: 1099511627776i64 };
+};
+
+func:usage = string() never fails {
+    pass "usage: npkimg info FILE...\n       npkimg hash FILE...\n       npkimg convert [OPTIONS] INPUT OUTPUT\n       npkimg frames INPUT PREFIX\n       npkimg bench RUNS FILE...\noptions: --size WxH, Wx or xH    --filter box|bilinear|mitchell|lanczos    --reduce 1|2|3    --level 0..9\nOUTPUT ends in .png, .qoi, .tga, .ppm, .pgm or .pam and must not exist yet. frames writes PREFIX0000.png and so on.";
+};
+
+func:concat3 = string(string:a, string:b, string:c) never fails { pass string_concat(string_concat(a, b), c); };
+
+func:status_text = string(ImgStatus:st) never fails {
+    Result<string>:name = st.to_string();
+    if (name.is_error) { pass "unknown error"; }
+    pass move(name.value);
+};
+
+func:part = string(string:text, int64:from, int64:to) never fails { pass (string_slice(text, from, to) ?| ""); };
+
+func:about = string(string:path, string:what) never fails { pass (raw concat3(path, ": ", what)); };
+
+func:ends_with = bool(string:text, string:tail) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    fixed uint8[]:e = string_bytes(tail);
+    if (e.len > t.len) { pass false; }
+    int64:i = 0i64;
+    while (i < e.len) decreases (e.len - i) {
+        uint8:c = t[t.len - e.len + i];
+        if ((c >= 65u8) && (c <= 90u8)) { c = c + 32u8; }
+        if (c != e[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// TGA has no mark, so its name has to tell.
+func:format_of = ImgFormat(string:path, fixed uint8[]:bytes) never fails {
+    ImgFormat:f = (raw probe_image(bytes)).format;
+    if ((f == ImgFormat.Unknown) && (raw ends_with(path, ".tga"))) { pass ImgFormat.Tga; }
+    pass f;
+};
+
+func:format_name = string(ImgFormat:f) never fails {
+    pick (f) {
+        (ImgFormat.Netpbm) { pass "Netpbm"; },
+        (ImgFormat.Tga)    { pass "TGA"; },
+        (ImgFormat.Qoi)    { pass "QOI"; },
+        (ImgFormat.Bmp)    { pass "BMP"; },
+        (ImgFormat.Ico)    { pass "ICO"; },
+        (ImgFormat.Cur)    { pass "CUR"; },
+        (ImgFormat.Png)    { pass "PNG"; },
+        (ImgFormat.Gif)    { pass "GIF"; },
+        (ImgFormat.Jpeg)   { pass "JPEG"; },
+        (ImgFormat.Webp)   { pass "WebP"; },
+        (*)                { pass "unknown"; }
+    }
+};
+
+func:size_text = string(int64:w, int64:h) never fails { pass (raw concat3(int_to_string(w), "x", int_to_string(h))); };
+
+// --- info and hash ---------------------------------------------------------
+
+func:info = string(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    if (!file.ok) { pass (raw about(path, "cannot be read")); }
+    fixed uint8[]:src = file.bytes[0i64...file.bytes.len];
+    ImgFormat:f = raw format_of(path, src);
+    if (f == ImgFormat.Unknown) { pass (raw about(path, "is of an unknown format")); }
+    ImgHeaderInfo:p = raw probe_as(f, src);
+    if (p.status != ImgStatus.Ok) { pass (raw about(path, raw status_text(p.status))); }
+    string:line = raw concat3(raw about(path, raw format_name(f)), " ", raw size_text(p.width => int64, p.height => int64));
+    line = raw concat3(line, ", ", int_to_string(p.bit_depth => int64));
+    line = raw concat3(line, " bits x ", int_to_string(p.channels => int64));
+    if (p.has_alpha) { line = string_concat(line, ", alpha"); }
+    if (p.is_animated) {
+        ImgSession:s = raw session_new();
+        AnimInfo:a = raw anim_open(@s, src, raw limits(), PixelFormat.Rgba8Srgb);
+        if (a.status == ImgStatus.Ok) {
+            line = raw concat3(line, ", frames: ", int_to_string(a.frame_count));
+            line = raw concat3(line, ", loops: ", is (a.loop_count == 0i64) : "forever" : int_to_string(a.loop_count));
+        }
+        drop anim_close(@s, a.anim);
+    }
+    drop say(STDOUT, line);
+    pass "";
+};
+
+func:hex = string(uint32:v) never fails {
+    string:out = "";
+    int64:i = 32i64;
+    while (i > 0i64) decreases i {
+        i = i - 4i64;
+        int64:d = ((v >> (i =>! uint32)) & 15u32) => int64;
+        out = string_concat(out, raw part("0123456789abcdef", d, d + 1i64));
+    }
+    pass out;
+};
+
+func:options = DecodeOptions(PixelFormat:f, int64:reduce) pure never fails {
+    pass DecodeOptions{ out_format: f, apply_orientation: true, reduce_log2: reduce =>! int32, icon_target_px: 0i32 };
+};
+
+// CRC-32 of the pixels as Rgba16Unorm, without the gaps between rows.
+func:hash = string(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    if (!file.ok) { pass (raw about(path, "cannot be read")); }
+    fixed uint8[]:src = file.bytes[0i64...file.bytes.len];
+    ImgSession:s = raw session_new();
+    DecodeResult:r = raw decode_as(@s, raw format_of(path, src), src, raw limits(), raw options(PixelFormat.Rgba16Unorm, 0i64));
+    if (r.status != ImgStatus.Ok) { pass (raw about(path, raw status_text(r.status))); }
+    ImageSurface:i = raw image_surface(@s, r.image);
+    int64:used = (i.width => int64) * 8i64;
+    int64:stride = i.stride_bytes => int64;
+    int64:h = i.height => int64;
+    uint32:sum = CRC32_INIT;
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        fixed uint8[]:px = raw image_pixels(@s, r.image);
+        sum = raw crc32_update(sum, px[(y * stride)...(y * stride + used)]);
+        y = y + 1i64;
+    }
+    drop say(STDOUT, raw concat3(raw concat3(raw hex(sum), " ", raw size_text(i.width => int64, h)), " ", path));
+    pass "";
+};
+
+// --- convert and frames ----------------------------------------------------
+
+struct:Wish = { bool:good; int64:w; int64:h; ResampleFilter:filter; int64:reduce; int64:level; int64:next; };
+
+// "800x600", "800x" or "x600": the side that is missing is 0.
+func:read_size = Wish(move Wish:o, string:text) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    int64:at = 0i64;
+    while (at < t.len) decreases (t.len - at) { if (t[at] == 120u8) { break; } at = at + 1i64; }
+    if (at >= t.len) { o.good = false; pass o; }
+    string:left = raw part(text, 0i64, at);
+    string:right = raw part(text, at + 1i64, t.len);
+    o.w = is (left.len == 0i64) : 0i64 : (raw number(left));
+    o.h = is (right.len == 0i64) : 0i64 : (raw number(right));
+    if ((o.w < 0i64) || (o.h < 0i64) || (o.w + o.h == 0i64) || (o.w > 262144i64) || (o.h > 262144i64)) { o.good = false; }
+    pass o;
+};
+
+func:read_options = Wish(cstring[]:argv) never fails {
+    Wish:o = Wish{ good: true, w: 0i64, h: 0i64, filter: ResampleFilter.Mitchell, reduce: 0i64, level: 6i64, next: 2i64 };
+    while (o.good && (o.next + 1i64 < argv.len)) decreases (argv.len - o.next) {
+        string:name = raw arg(argv, o.next);
+        string:value = raw arg(argv, o.next + 1i64);
+        if (string_equals(name, "--size")) { o = raw read_size(move(o), value); }
+        else if (string_equals(name, "--reduce")) { o.reduce = raw number(value); o.good = (o.reduce >= 0i64) && (o.reduce <= 3i64); }
+        else if (string_equals(name, "--level")) { o.level = raw number(value); o.good = (o.level >= 0i64) && (o.level <= 9i64); }
+        else if (string_equals(name, "--filter")) {
+            if (string_equals(value, "box")) { o.filter = ResampleFilter.Box; }
+            else if (string_equals(value, "bilinear")) { o.filter = ResampleFilter.Bilinear; }
+            else if (string_equals(value, "lanczos")) { o.filter = ResampleFilter.Lanczos3; }
+            else { o.good = string_equals(value, "mitchell"); }
+        } else { break; }
+        o.next = o.next + 2i64;
+    }
+    pass o;
+};
+
+// Writes an image in the format that the name of the file ends with.
+func:save = string(ImgSession->:s, ImageId:id, string:path, int64:level) never fails {
+    ImageSurface:i = raw image_surface(s, id);
+    bool:png = raw ends_with(path, ".png");
+    bool:qoi = raw ends_with(path, ".qoi");
+    bool:tga = raw ends_with(path, ".tga");
+    int64:most = raw encode_netpbm_bound(i.width, i.height, i.format);
+    if (png) { most = raw encode_png_bound(i.width, i.height, i.format); }
+    if (qoi) { most = raw encode_qoi_bound(i.width, i.height, i.format); }
+    if (tga) { most = raw encode_tga_bound(i.width, i.height, i.format); }
+    buffer:out = buffer_new(most);
+    EncodeResult:e = EncodeResult{ status: ImgStatus.Ok, bytes_written: 0i64 };
+    if (png)      { e = raw encode_png(s, id, level =>! int32, out[0i64...most]); }
+    else if (qoi) { e = raw encode_qoi(s, id, out[0i64...most]); }
+    else if (tga) { e = raw encode_tga(s, id, true, out[0i64...most]); }
+    else          { e = raw encode_netpbm(s, id, out[0i64...most]); }
+    if (e.status != ImgStatus.Ok) { pass (raw about(path, raw status_text(e.status))); }
+    if (!(raw save_file(path, out[0i64...e.bytes_written]))) { pass (raw about(path, "cannot be written, or it exists")); }
+    pass "";
+};
+
+// The pixel format that loses nothing of the source and that the output can have.
+func:format_for = PixelFormat(ImgHeaderInfo:p, string:path) never fails {
+    if (raw ends_with(path, ".pgm")) { pass PixelFormat.R8Unorm; }
+    if (raw ends_with(path, ".ppm")) { pass PixelFormat.Rgb8Srgb; }
+    bool:wide = (p.bit_depth > 8u8) && ((raw ends_with(path, ".png")) || (raw ends_with(path, ".pam")));
+    if (wide) { pass PixelFormat.Rgba16Unorm; }
+    if ((p.channels == 1u8) && (!p.has_alpha) && (!(raw ends_with(path, ".qoi"))) && (!(raw ends_with(path, ".pam")))) { pass PixelFormat.R8Unorm; }
+    pass PixelFormat.Rgba8Srgb;
+};
+
+func:known_output = bool(string:path) never fails {
+    pass ((raw ends_with(path, ".png")) || (raw ends_with(path, ".qoi")) || (raw ends_with(path, ".tga")) || (raw ends_with(path, ".ppm"))
+          || (raw ends_with(path, ".pgm")) || (raw ends_with(path, ".pam")));
+};
+
+func:convert = string(cstring[]:argv) never fails {
+    Wish:o = raw read_options(argv);
+    if ((!o.good) || (argv.len != o.next + 2i64)) { pass (raw usage()); }
+    string:from = raw arg(argv, o.next);
+    string:to = raw arg(argv, o.next + 1i64);
+    if (!(raw known_output(to))) { pass (raw usage()); }
+    FileBytes:file = raw load_file(from);
+    if (!file.ok) { pass (raw about(from, "cannot be read")); }
+    fixed uint8[]:src = file.bytes[0i64...file.bytes.len];
+    ImgFormat:f = raw format_of(from, src);
+    PixelFormat:px = raw format_for(raw probe_as(f, src), to);
+    // A mask of coverage and a picture in greys are weighed differently, and this is a picture.
+    bool:resize = (o.w + o.h) > 0i64;
+    ImgSession:s = raw session_new();
+    DecodeResult:r = raw decode_as(@s, f, src, raw limits(), raw options(is (resize && (px == PixelFormat.R8Unorm)) : PixelFormat.Rgba8Srgb : px, o.reduce));
+    if (r.status != ImgStatus.Ok) { pass (raw about(from, raw status_text(r.status))); }
+    if (resize) {
+        ImageSurface:i = raw image_surface(@s, r.image);
+        int64:iw = i.width => int64;
+        int64:ih = i.height => int64;
+        int64:w = is (o.w > 0i64) : o.w : ((iw * o.h + ih / 2i64) / ih);
+        int64:h = is (o.h > 0i64) : o.h : ((ih * o.w + iw / 2i64) / iw);
+        DecodeResult:sized = raw resample(@s, r.image, (is (w < 1i64) : 1i64 : w) =>! int32, (is (h < 1i64) : 1i64 : h) =>! int32, o.filter, raw limits(), px);
+        if (sized.status != ImgStatus.Ok) { pass (raw about(from, raw status_text(sized.status))); }
+        drop image_release(@s, r.image);
+        r = sized;
+    }
+    pass (raw save(@s, r.image, to, o.level));
+};
+
+func:frames = string(string:from, string:prefix) never fails {
+    FileBytes:file = raw load_file(from);
+    if (!file.ok) { pass (raw about(from, "cannot be read")); }
+    fixed uint8[]:src = file.bytes[0i64...file.bytes.len];
+    ImgSession:s = raw session_new();
+    AnimInfo:a = raw anim_open(@s, src, raw limits(), PixelFormat.Rgba8Srgb);
+    if (a.status != ImgStatus.Ok) { pass (raw about(from, raw status_text(a.status))); }
+    int64:n = 0i64;
+    while (n < a.frame_count) decreases (a.frame_count - n) {
+        AnimFrame:f = raw anim_next_frame(@s, a.anim, src);
+        if (f.status != ImgStatus.Ok) { pass (raw about(from, raw status_text(f.status))); }
+        string:digits = int_to_string(10000i64 + n);
+        // 10003 becomes 0003. From frame 10000 on, the number has five digits.
+        string:number = is (n < 10000i64) : (raw part(digits, 1i64, 5i64)) : int_to_string(n);
+        string:path = raw concat3(prefix, number, ".png");
+        string:bad = raw save(@s, a.canvas, path, 6i64);
+        if (bad.len > 0i64) { pass bad; }
+        drop say(STDOUT, raw concat3(path, " ", string_concat(int_to_string(f.delay_ms), " ms")));
+        n = n + 1i64;
+    }
+    drop anim_close(@s, a.anim);
+    pass "";
+};
+
+// --- bench -----------------------------------------------------------------
+
+// The shortest of several times that decoding a file takes, in nanoseconds, to Rgba8Srgb.
+func:bench = string(string:path, int64:runs) never fails {
+    FileBytes:file = raw load_file(path);
+    if (!file.ok) { pass (raw about(path, "cannot be read")); }
+    fixed uint8[]:src = file.bytes[0i64...file.bytes.len];
+    ImgFormat:f = raw format_of(path, src);
+    ImgSession:s = raw session_new();
+    int64:best = 0i64;
+    int64:pixels = 0i64;
+    int64:i = 0i64;
+    while (i < runs) decreases (runs - i) {
+        int64:t = mono_now();
+        DecodeResult:r = raw decode_as(@s, f, src, raw limits(), raw options(PixelFormat.Rgba8Srgb, 0i64));
+        t = mono_now() - t;
+        if (r.status != ImgStatus.Ok) { pass (raw about(path, raw status_text(r.status))); }
+        ImageSurface:info = raw image_surface(@s, r.image);
+        pixels = (info.width => int64) * (info.height => int64);
+        drop image_release(@s, r.image);
+        if ((i == 0i64) || (t < best)) { best = t; }
+        i = i + 1i64;
+    }
+    drop say(STDOUT, raw concat3(raw concat3(int_to_string(best), " ns ", int_to_string(pixels)), " pixels ", path));
+    pass "";
+};
+
+func:run = string(cstring[]:argv) never fails {
+    string:what = raw arg(argv, 1i64);
+    if (string_equals(what, "convert")) { pass (raw convert(argv)); }
+    if (string_equals(what, "frames") && (argv.len == 4i64)) { pass (raw frames(raw arg(argv, 2i64), raw arg(argv, 3i64))); }
+    bool:timed = string_equals(what, "bench");
+    int64:runs = is (timed) : (raw number(raw arg(argv, 2i64))) : 0i64;
+    int64:i = is (timed) : 3i64 : 2i64;
+    bool:known = string_equals(what, "info") || string_equals(what, "hash") || (timed && (runs > 0i64));
+    if ((!known) || (i >= argv.len)) { pass (raw usage()); }
+    while (i < argv.len) decreases (argv.len - i) {
+        string:path = raw arg(argv, i);
+        string:bad = "";
+        if (timed) { bad = raw bench(path, runs); }
+        else if (string_equals(what, "info")) { bad = raw info(path); }
+        else { bad = raw hash(path); }
+        if (bad.len > 0i64) { pass bad; }
+        i = i + 1i64;
+    }
+    pass "";
+};
+
+func:main = int32(cstring[]:argv) {
+    string:bad = raw run(argv);
+    if (bad.len > 0i64) { drop say(STDERR, string_concat("npkimg: ", bad)); exit 1i32; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

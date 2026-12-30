@@ -88,3 +88,6 @@ pub func:probe_image = ImgHeaderInfo(fixed uint8[]:bytes) never fails {
     if (other) { pass (raw bad_head(ImgStatus.ErrUnknownFormat, ImgFormat.Unknown)).info; }
     pass info;
 };
+
+// The same for a format that the caller knows, as it has to for TGA.
+pub func:probe_as = ImgHeaderInfo(ImgFormat:f, fixed uint8[]:bytes) never fails { pass (raw codec_head(f, bytes, 0i64)).info; };

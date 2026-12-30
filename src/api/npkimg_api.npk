@@ -5,7 +5,7 @@ mod:npkimg_api;
 pub use "../session/img_session.npk".{
     ImgSession, session_new, image_surface, image_pixels, image_icc, image_release, anim_close};
 pub use "../contracts/pixel_types.npk".*;
-pub use "../codecs/probe.npk".{probe_image, sniff_format};
+pub use "../codecs/probe.npk".{probe_image, probe_as, sniff_format};
 use "../session/img_session.npk".*;
 use "../session/anim_canvas.npk".*;
 use "../codecs/probe.npk".{codec_head};
@@ -61,8 +61,8 @@ func:kept = DecodeResult(ImageId:id) pure never fails {
 // A hot spot has 16 bits: enough for every cursor, but not for every image.
 func:hot = int16(int64:v) pure never fails { pass ((is ((v < 0i64) || (v > 32767i64)) : 0i64 : v) =>! int16); };
 
-// Decodes a file of a known format. The size is checked before anything is allocated.
-pub func:decode_as = DecodeResult(ImgSession->:s, ImgFormat:f, fixed uint8[]:bytes, ImageLimits:lim, DecodeOptions:opt) never fails {
+// The size is checked before anything is allocated. With an image in `into`, the pixels go into its memory.
+func:decode_to = DecodeResult(ImgSession->:s, ImageId:into, ImgFormat:f, fixed uint8[]:bytes, ImageLimits:lim, DecodeOptions:opt) never fails {
     int64:target = opt.icon_target_px => int64;
     ImageHead:head = raw codec_head(f, bytes, target);
     if (head.info.status != ImgStatus.Ok) { pass (raw refused(head.info.status)); }
@@ -82,32 +82,69 @@ pub func:decode_as = DecodeResult(ImgSession->:s, ImgFormat:f, fixed uint8[]:byt
     if (move_to.plan == ColorPlan.CannotConvert) { cicp = head.cicp; flags = flags | COLOR_NOT_CONVERTED; }
     if ((flags & COLOR_NOT_CONVERTED) != 0u8) { warnings = warnings | WARN_COLOR_NOT_CONVERTED; }
 
-    Budget:b = raw session_budget(s, lim);
     int64:reduce = opt.reduce_log2 => int64;
-    if (!(raw charge(@b, raw sink_cost(w, h, opt.out_format, reduce, turn)))) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
-    RowSink:k = raw sink_open(w, h, opt.out_format, reduce, turn, move_to);
+    Outcome:o = raw sink_outcome(w, h, opt.out_format, reduce, turn);
+    int64:cost = raw sink_cost(w, h, opt.out_format, reduce, turn);
+    int64:slot = raw image_slot(s, into);
+    if (slot > 0i64) {
+        ImageSurface:was = raw image_surface(s, into);
+        if (((was.width => int64) != o.w) || ((was.height => int64) != o.h) || (was.format != opt.out_format)) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
+        cost = cost - o.bytes;
+    }
+    Budget:b = raw session_budget(s, lim);
+    if (!(raw charge(@b, cost))) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
+    buffer:pixels = buffer_new(0i64);
+    if (slot > 0i64) { pixels = raw session_take(s, slot); } else { pixels = buffer_new(o.bytes); }
+    RowSink:k = raw sink_over(w, h, opt.out_format, reduce, turn, move_to, move(pixels));
     ImgStatus:done = raw codec_decode(f, bytes, target, @k, @b);
-    if (done != ImgStatus.Ok) { pass (raw refused(done)); }
     warnings = warnings | k.warnings;
+    if (slot > 0i64) {
+        ImageSurface:info = raw image_surface(s, into);
+        if (done == ImgStatus.Ok) { info = raw sink_surface(@k, cicp, flags & ~COLOR_HAS_ICC, is (opt.apply_orientation) : 1u8 : (head.orientation =>! uint8)); }
+        drop session_put(s, slot, info, move(k.out));
+        pass DecodeResult{ status: done, image: into, warnings: warnings };
+    }
+    if (done != ImgStatus.Ok) { pass (raw refused(done)); }
     buffer:icc = buffer_new(0i64);
     if ((flags & COLOR_HAS_ICC) != 0u8) {
         icc = raw codec_icc(f, bytes, target, @b);
         if (icc.len == 0i64) { flags = flags & ~COLOR_HAS_ICC; warnings = warnings | WARN_CHUNK_DROPPED; }
     }
     ImageSurface:info = raw sink_surface(@k, cicp, flags, is (opt.apply_orientation) : 1u8 : (head.orientation =>! uint8));
-    info.hotspot_x = (head.hot_x >> reduce) =>! int16;
-    info.hotspot_y = (head.hot_y >> reduce) =>! int16;
+    info.hotspot_x = raw hot(head.hot_x >> reduce);
+    info.hotspot_y = raw hot(head.hot_y >> reduce);
     ImageId:id = raw session_add(s, info, move(k.out), move(icc));
     if (id.i == NO_IMAGE.i) { pass (raw refused(ImgStatus.ErrQuotaExceeded)); }
     pass DecodeResult{ status: ImgStatus.Ok, image: id, warnings: warnings };
 };
 
+// Decodes a file of a known format.
+pub func:decode_as = DecodeResult(ImgSession->:s, ImgFormat:f, fixed uint8[]:bytes, ImageLimits:lim, DecodeOptions:opt) never fails {
+    pass (raw decode_to(s, NO_IMAGE, f, bytes, lim, opt));
+};
+
+// Decodes into an image that is there already and has the size and format of the result: a film shows one picture after the other in the
+// same memory. A file that turns out to be damaged leaves parts of both pictures, and the image stays the caller's in any case.
+pub func:decode_into = DecodeResult(ImgSession->:s, ImageId:into, ImgFormat:f, fixed uint8[]:bytes, ImageLimits:lim, DecodeOptions:opt) never fails {
+    if ((raw image_slot(s, into)) == 0i64) { pass (raw refused(ImgStatus.ErrInvalidArgument)); }
+    DecodeResult:r = raw decode_to(s, into, f, bytes, lim, opt);
+    r.image = into;
+    pass r;
+};
+
+// The picture of a glyph from a font: the bytes of the image only, which the caller has found in the tables `sbix` or `CBDT`.
+pub func:decode_font_bitmap_strike = DecodeResult(ImgSession->:s, StrikeKind:kind, fixed uint8[]:payload, ImageLimits:lim) never fails {
+    if (kind == StrikeKind.Tiff) { pass (raw refused(ImgStatus.ErrUnsupportedFormat)); }
+    DecodeOptions:opt = DecodeOptions{ out_format: PixelFormat.Bgra8Premul, apply_orientation: false, reduce_log2: 0i32, icon_target_px: 0i32 };
+    pass (raw decode_as(s, is (kind == StrikeKind.Png) : ImgFormat.Png : ImgFormat.Jpeg, payload, lim, opt));
+};
+
 // Decodes a file of any format but TGA, which can't be recognized. Of an animation this is the image that stands for it, mostly its
 // first frame.
 pub func:decode_auto = DecodeResult(ImgSession->:s, fixed uint8[]:bytes, ImageLimits:lim, DecodeOptions:opt) never fails {
-    ImgFormat:f = raw sniff_format(bytes);
-    if (f == ImgFormat.Unknown) { pass (raw refused(is (bytes.len == 0i64) : ImgStatus.ErrTruncatedHeader : ImgStatus.ErrUnknownFormat)); }
-    pass (raw decode_as(s, f, bytes, lim, opt));
+    ImgHeaderInfo:p = raw probe_image(bytes);
+    if (p.status != ImgStatus.Ok) { pass (raw refused(p.status)); }
+    pass (raw decode_as(s, p.format, bytes, lim, opt));
 };
 
 // --- Animations ------------------------------------------------------------
@@ -161,8 +198,9 @@ func:codec_frame_decode = ImgStatus(AnimState:a, fixed uint8[]:src, FrameHead:f,
 // Opens an animated PNG, GIF or WebP. Nothing is drawn yet: `canvas` is transparent until the first anim_next_frame. A file with one
 // image is an animation of one frame.
 pub func:anim_open = AnimInfo(ImgSession->:s, fixed uint8[]:bytes, ImageLimits:lim, PixelFormat:out_format) never fails {
-    ImgFormat:f = raw sniff_format(bytes);
-    if (f == ImgFormat.Unknown) { pass (raw no_animation(ImgStatus.ErrUnknownFormat)); }
+    ImgHeaderInfo:p = raw probe_image(bytes);
+    if (p.status != ImgStatus.Ok) { pass (raw no_animation(p.status)); }
+    ImgFormat:f = p.format;
     ImageHead:head = raw codec_head(f, bytes, 0i64);
     if (head.info.status != ImgStatus.Ok) { pass (raw no_animation(head.info.status)); }
     int64:w = head.info.width => int64;
