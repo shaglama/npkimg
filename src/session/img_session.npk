@@ -3,6 +3,7 @@ mod:img_session;
 // The images a caller holds, and the account of their bytes. A codec never sees the session: it gets a
 // Budget, works in buffers of its own, and the facade adds the finished image here.
 pub use "../contracts/pixel_types.npk".*;
+use "./byte_cursor.npk".{trade_buffers};
 
 fixed int64:MAX_IMAGES = 1048576i64;                // 2^20 at a time
 fixed int64:LAST_ID = 9223372036853727231i64;       // 2^63 - 1 - 2^20: no number after this one can follow
@@ -146,10 +147,13 @@ pub func:image_release = NIL(ImgSession->:s, ImageId:id) never fails {
     pass NIL;
 };
 
-// Takes a buffer out of a list, and leaves an empty one in its place.
+// Takes a buffer out of a list, and leaves an empty one in its place. The two trade places as they stand,
+// because to the borrow checker what `list_swap_remove` returns is a pointer into the list: in a program that
+// keeps the session in a large struct it would take the whole struct for borrowed.
 pub func:list_lend = buffer(List<buffer>->:l, int64:i) never fails {
-    drop list_push(l, buffer_new(0i64));
-    pass (raw list_swap_remove(l, i));
+    buffer:b = buffer_new(0i64);
+    drop trade_buffers(@(<-l)[i], @b);
+    pass b;
 };
 
 // Lends out the pixels of slot i, which image_slot has found. Until they are back the image has none. The account doesn't change.

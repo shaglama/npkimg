@@ -82,6 +82,15 @@ pub func:copy_bytes = NIL(uint8[]:dst, int64:to_pos, fixed uint8[]:src, int64:fr
     pass NIL;
 };
 
+// Each buffer goes where the other one was. A buffer is three words: where its bytes are, how many it has, and how many it may get.
+pub func:trade_buffers = NIL(buffer->:a, buffer->:b) never fails {
+    uint64[3]:t = [0u64, 0u64, 0u64];
+    discard(mmov((@t[0i64]) =>! wild uint8->, a =>! wild uint8->, 24i64));
+    discard(mmov(a =>! wild uint8->, b =>! wild uint8->, 24i64));
+    discard(mmov(b =>! wild uint8->, (@t[0i64]) =>! wild uint8->, 24i64));
+    pass NIL;
+};
+
 pub func:fill_bytes = NIL(uint8[]:dst, uint8:value) never fails {
     discard(memset(dst.ptr =>! wild uint8->, value => int64, dst.len));
     pass NIL;

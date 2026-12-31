@@ -135,7 +135,7 @@ def main() -> None:
             assert roots, f"{name}.npk has no harness"
             for f in roots:
                 short = f.split(".")[-1].removesuffix("_harness") if name == "proofs" else ""
-                entries.append((Path(f"{built[name]}.ll"), f, "" if short in relations else harnesses[name], models.get(short, ())))
+                entries.append((Path(f"{built[name]}.ll"), f, "" if short in relations else harnesses[name], models.get(short or name, ())))
         entries.sort(key=lambda e: e[2] != "")          # the slow ones first
         if wanted("code"):
             for name in WHOLE:

@@ -84,6 +84,14 @@ func:session_test = int32() never fails {
     pass 0i32;
 };
 
+// For NIKOS, which can't follow the bytes of a buffer to another place: two buffers that have traded their lengths, too.
+pub func:trade_model = NIL(buffer->:a, buffer->:b) never fails {
+    int64:n = (<-a).len;
+    <-a = buffer_new((<-b).len);
+    <-b = buffer_new(n);
+    pass NIL;
+};
+
 // NIKOS follows one image at a time through the session. The requests for memory are any.
 pub func:nikos_proof_harness = int32() never fails {
     Budget:b = raw budget_new(raw veil_int(100i64, 0i64, 5000i64), raw limits(raw veil_int(1000i64, -1i64, 5000i64), 50i64));

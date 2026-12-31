@@ -82,6 +82,7 @@
   "npk.img_session.image_release": {"bounds": 6, "overflow": 1},
   "npk.img_session.image_slot": {"bounds": 1},
   "npk.img_session.image_surface": {"bounds": 1},
+  "npk.img_session.list_lend": {"bounds": 1},
   "npk.img_session.refund": {"overflow": 1},
   "npk.img_session.session_add": {"bounds": 5, "overflow": 3},
   "npk.img_session.session_add_anim": {"bounds": 5, "overflow": 4, "terminate": 2},

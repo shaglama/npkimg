@@ -7,5 +7,5 @@ from suite import Program
 
 program = Program(Path(__file__).with_suffix(".npk"))
 program.both()
-program.prove()
+program.prove(models=("byte_cursor.trade_buffers=wp01_session.trade_model",))
 print("WP-01 PASS: images come and go, a released handle finds nothing, and the account of their bytes returns to zero")

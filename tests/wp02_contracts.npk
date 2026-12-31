@@ -70,6 +70,15 @@ func:sizes_test = int32() never fails {
     pass 0i32;
 };
 
+func:trades = int32() never fails {
+    buffer:left = buffer_new(7i64);
+    buffer:right = buffer_new(5i64);
+    left[6i64] = 66u8;
+    drop trade_buffers(@left, @right);
+    if ((left.len != 5i64) || (right.len != 7i64)) { pass 90i32; }
+    pass (is (right[6i64] == 66u8) : 0i32 : 91i32);
+};
+
 // Reading a header of any bytes, from any place in them, to any length.
 pub func:nikos_proof_harness = int32() never fails {
     buffer:b = buffer_new(64i64);
@@ -86,6 +95,9 @@ pub func:nikos_proof_harness = int32() never fails {
     }
     if (raw starts_with(b[0i64...n], raw veil_int(1i64, -9i64, 99i64), "RIFF")) { sum = sum + 1i64; }
     if (sum < 0i64) { pass 40i32; }
+    buffer:left = buffer_new(7i64);
+    buffer:right = buffer_new(5i64);
+    drop trade_buffers(@left, @right);
     pass 0i32;
 };
 
@@ -93,6 +105,8 @@ func:main = int32(cstring[]:argv) {
     int32:r = raw bytes_test();
     if (r != 0i32) { exit r; }
     r = raw sizes_test();
+    if (r != 0i32) { exit r; }
+    r = raw trades();
     if (r != 0i32) { exit r; }
     exit (raw nikos_proof_harness());
 };

@@ -917,6 +917,12 @@ pub func:head_model = ImageHead(ImgFormat:f, fixed uint8[]:src, int64:target) ne
 pub func:probe_model = ImgHeaderInfo(fixed uint8[]:bytes) never fails { pass (raw head_model(ImgFormat.Gif, bytes, 0i64)).info; };
 pub func:decode_model = ImgStatus(ImgFormat:f, fixed uint8[]:src, int64:target, RowSink->:k, Budget->:b) never fails { pass (raw some_status()); };
 pub func:profile_of_model = buffer(ImgFormat:f, fixed uint8[]:src, int64:target, Budget->:b) never fails { pass buffer_new(200i64); };
+pub func:trade_model = NIL(buffer->:a, buffer->:b) never fails {
+    int64:n = (<-a).len;
+    <-a = buffer_new((<-b).len);
+    <-b = buffer_new(n);
+    pass NIL;
+};
 pub func:rows_model = NIL(uint8[]:out, int64:stride, PixelFormat:format, fixed uint8[]:px, ImageSurface:info, Axis:ax, Axis:ay, ResampleFilter:f) never fails { pass NIL; };
 pub func:blit_model = bool(uint8[]:dst, Raster:d, int64:x, int64:y, fixed uint8[]:src, Raster:s, Area:from, BlitMode:mode) never fails { pass true; };
 pub func:turned_model = bool(uint8[]:dst, Raster:d, fixed uint8[]:src, Raster:s, int64:turn) never fails { pass true; };

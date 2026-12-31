@@ -40,6 +40,9 @@ MODELS["facade_film"] = ("probe.probe_image=proofs.good_probe_model", "probe.cod
                          "npkimg_api.codec_frame=proofs.frame_model", "npkimg_api.codec_frame_decode=proofs.frame_pixels_model",
                          "anim_canvas.clear_area=proofs.clear_model", "anim_canvas.copy_area=proofs.copy_model", "anim_canvas.draw_area=proofs.draw_area_model",
                          "anim_canvas.publish_area=proofs.publish_model", "npkimg_api.codec_decode=proofs.decode_model")
+for name in "facade", "facade_sizes", "facade_parts", "facade_film":        # NIKOS can't follow the bytes of a buffer to another place
+    MODELS[name] += ("byte_cursor.trade_buffers=proofs.trade_model",)
+MODELS["wp01_session"] = ("byte_cursor.trade_buffers=wp01_session.trade_model",)       # of the harness in tests/wp01_session.npk, for wp27_proofs.py
 RELATIONS = "facade_sizes", "facade_parts", "facade_film"          # these need the manifest's domain too, which takes long
 MODELS["icc"] = "png_apng.inflate_profile=proofs.inflated_model", "webp_vp8_riff.webp_parse=proofs.webp_info_model"
 MODELS["icc_jpeg"] = ("jpeg_exif.icc_parts=proofs.parts_model",)
